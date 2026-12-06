@@ -299,3 +299,10 @@ test('自愈：下载任务已被标 completed 但种子只有 97% → 退回 do
   const after2 = tasksRepo.get(dt.id);
   assert.notEqual(after2.status, 'failed');
 });
+
+test('自愈：还在归档的任务 progress=100（历史遗留）→ 归零', async () => {
+  const t = tasksRepo.create({ module: 'transmission', title: 'Archiving', platform: 'BT' });
+  tasksRepo.update(t.id, { status: 'archiving', progress: 100 });
+  await btHarvestTick();
+  assert.equal(tasksRepo.get(t.id).progress, 0);
+});

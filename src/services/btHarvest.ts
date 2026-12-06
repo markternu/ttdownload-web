@@ -565,6 +565,15 @@ export async function btHarvestTick({ dryRun = false } = {}): Promise<HarvestSum
       logger.child('bt-harvest').mark('BT_HARVEST',
         `自愈假完成：任务 #${dt.id} 退回 downloading（transmission ${realProgress.toFixed(1)}%）`, { taskId: dt.id });
     }
+    // 4b) 历史 createPublishTask 把「刚开始归档」的任务写成 progress=100 →
+    //     还在归档/加密的任务显示 100% 一律归零（已完成的不动）
+    const inFlight = tasksRepo.list({ statuses: ['archiving', 'encrypting'], pageSize: 500 }).items;
+    for (const t of inFlight) {
+      if (Number(t.progress) >= 100) {
+        tasksRepo.update(t.id, { progress: 0 });
+        logger.child('bt-harvest').mark('BT_HARVEST', `自愈假进度：归档/加密中的任务 #${t.id} 进度从 100 归零`);
+      }
+    }
   }
 
   return summary;
