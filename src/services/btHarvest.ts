@@ -531,6 +531,42 @@ export async function btHarvestTick({ dryRun = false } = {}): Promise<HarvestSum
     }
   }
 
+  // ---------- ⑤ 自愈：网页显示 completed/100%，但 transmission 里其实还没下完 ----------
+  // 历史遗留（修复前扫货误判）任务：下载任务已被标 completed，但种子 percentDone < 1。
+  // 这里把它退回 downloading 并用 transmission 的真实进度覆盖，否则网页会一直假 100%。
+  if (!dryRun) {
+    const torrentById = new Map(torrents.map((t) => [t.id, t]));
+    const completed = tasksRepo.list({ modules: ['transmission'], statuses: ['completed'], pageSize: 500 })
+      .items as TaskWithPayload[];
+    for (const dt of completed) {
+      const tid = Number((dt.payload ?? {}).torrentId ?? 0);
+      if (!tid) continue;
+      const tor = torrentById.get(tid);
+      if (!tor || tor.percentDone >= 1) continue;
+      const realProgress = Math.min(99.9, Math.max(0, tor.percentDone * 100));
+      tasksRepo.update(dt.id, {
+        status: 'downloading',
+        progress: realProgress,
+        speedBps: 0,
+        finishedAt: null,
+        error: null,
+        payload: {
+          ...((dt.payload ?? {}) as Record<string, unknown>),
+          btLastProgress: realProgress,
+          btLastCheckAt: new Date().toISOString(),
+          harvestedAt: null,
+        },
+      });
+      const seedId = Number((dt.payload ?? {}).seedId ?? 0);
+      if (seedId) seedsRepo.update(seedId, { status: 'downloading' });
+      taskLog(dt.id).warn(
+        `自愈：transmission 显示该种子只有 ${realProgress.toFixed(1)}%（未下完），任务从 completed 退回 downloading；等真正下完再扫货`,
+      );
+      logger.child('bt-harvest').mark('BT_HARVEST',
+        `自愈假完成：任务 #${dt.id} 退回 downloading（transmission ${realProgress.toFixed(1)}%）`, { taskId: dt.id });
+    }
+  }
+
   return summary;
 }
 

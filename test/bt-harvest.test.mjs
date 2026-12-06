@@ -282,3 +282,20 @@ test('完成目录：种子还没 100%（percentDone<1）→ 不扫货、下载�
   const s2 = await btHarvestTick();
   assert.equal(s2.published, 1, '下完后应该能扫到');
 });
+
+test('自愈：下载任务已被标 completed 但种子只有 97% → 退回 downloading 显示真实进度', async () => {
+  mock.state.torrents = [{ id: 12, name: 'Heal', hashString: 'h12', percentDone: 0.97 }];
+  const dt = tasksRepo.create({ module: 'transmission', title: 'Heal', platform: 'BT' });
+  tasksRepo.update(dt.id, { status: 'completed', progress: 100, payload: { torrentId: 12 } });
+
+  await btHarvestTick();
+  const after = tasksRepo.get(dt.id);
+  assert.equal(after.status, 'downloading', '假完成要退回下载中');
+  assert.ok(Math.abs(after.progress - 97) < 0.5, `进度应显示 97% 左右，实际 ${after.progress}`);
+
+  // 种子真的 100% 后不会被退回
+  mock.state.torrents = [{ id: 12, name: 'Heal', hashString: 'h12', percentDone: 1 }];
+  await btHarvestTick();
+  const after2 = tasksRepo.get(dt.id);
+  assert.notEqual(after2.status, 'failed');
+});

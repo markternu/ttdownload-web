@@ -455,8 +455,10 @@ export function handoffToArchive(
     payload.pendingDirCleanupName = opts.torrentName ?? originalName;
   }
   tasksRepo.update(taskId, {
+    // ⚠️ 这里只是"开始归档"，还不能显示 100% —— 以前写 100 会让 BT 页在
+    //    种子还没下完时就显示 100%（用户实测踩过）。进度交给后续阶段更新。
     status: 'archiving',
-    progress: 100,
+    progress: 0,
     speedBps: 0,
     etaSec: 0,
     totalBytes: sizeBytes,
