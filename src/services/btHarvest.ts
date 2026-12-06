@@ -267,6 +267,10 @@ export async function btHarvestTick({ dryRun = false } = {}): Promise<HarvestSum
     if (alreadyHarvesting(abs)) continue;
 
     const torrent = byName.get(entry.name);
+    // ⚠️ 种子还没下完（percentDone < 1）时，完成目录里出现的只是"下了一半的文件"
+    //    （transmission 关闭 incomplete-dir 时就是这种情况）。绝不能扫货，更不能把
+    //    下载任务标成 100% —— 否则网页显示 100%、transmission 里其实还在下。
+    if (torrent && torrent.percentDone < 1) continue;
     const all = entry.isDirectory() ? collectFiles(abs) : [abs];
     const inflightDone = filesInFlight();
     const videos = all.filter((f) => isVideo(f) && sizeOf(f) > 0 && !inflightDone.has(path.resolve(f)));
@@ -461,7 +465,11 @@ export async function btHarvestTick({ dryRun = false } = {}): Promise<HarvestSum
     // 3c) 下载任务收尾
     if (h.downloadTaskId) {
       const dt = tasksRepo.get(Number(h.downloadTaskId)) as TaskWithPayload | null;
-      if (dt && !['completed', 'failed', 'cancelled'].includes(dt.status)) {
+      const tor = dt ? torrents.find((t) => t.id === Number(((dt.payload ?? {}) as Record<string, unknown>).torrentId ?? 0)) : undefined;
+      if (dt && tor && tor.percentDone < 1) {
+        // 种子还在下：绝不能标 100%（网页会假 100%，transmission 里却没下完）
+        taskLog(Number(h.downloadTaskId)).warn('种子仍在下载中（percentDone<1），暂不把下载任务标完成');
+      } else if (dt && !['completed', 'failed', 'cancelled'].includes(dt.status)) {
         tasksRepo.update(Number(h.downloadTaskId), {
           status: 'completed',
           progress: 100,

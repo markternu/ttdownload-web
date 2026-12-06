@@ -262,3 +262,23 @@ test('种子 100% 但没有任何视频 → 下载任务也标完成（不永远
   assert.equal(tasksRepo.get(dt.id).status, 'completed', '没有可发布视频的种子下完了也应标完成');
   assert.equal(harvestTasks().length, 0, '没有视频就不该建归档任务');
 });
+
+test('完成目录：种子还没 100%（percentDone<1）→ 不扫货、下载任务不能标 100%', async () => {
+  const dir = path.join(completeDir, 'StillDownloading');
+  writeFile(path.join(dir, 'part.mp4'), 50);
+  mock.state.torrents = [{ id: 11, name: 'StillDownloading', hashString: 'h11', percentDone: 0.42 }];
+
+  const dt = tasksRepo.create({ module: 'transmission', title: 'StillDownloading', platform: 'BT' });
+  tasksRepo.update(dt.id, { status: 'downloading', progress: 42, payload: { torrentId: 11 } });
+
+  const s = await btHarvestTick();
+  assert.equal(s.published, 0, '种子没下完，完成目录里只是半成品，绝不能扫');
+  const after = tasksRepo.get(dt.id);
+  assert.notEqual(after.status, 'completed', '不能把下载任务标成完成');
+  assert.ok(after.progress < 100, `进度不能变 100（实际 ${after.progress}）`);
+
+  // 种子真下完了 → 下一轮正常扫货
+  mock.state.torrents = [{ id: 11, name: 'StillDownloading', hashString: 'h11', percentDone: 1 }];
+  const s2 = await btHarvestTick();
+  assert.equal(s2.published, 1, '下完后应该能扫到');
+});

@@ -186,7 +186,7 @@ export default function DashboardPage() {
                           <div className="w-28">
                             <ProgressBar value={task.progress} size="sm" />
                             <span className="text-[11px] text-slate-400 tabular-nums">
-                              {Math.round(task.progress)}%
+                              {task.progress % 1 === 0 ? task.progress : task.progress.toFixed(1)}%
                             </span>
                           </div>
                         </td>
