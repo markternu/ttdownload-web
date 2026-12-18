@@ -49,6 +49,16 @@ function isPermanentError(msg: string): boolean {
  */
 const THROTTLE_RETRY_DELAY_MS = 10 * 60_000;
 const retryNotBefore = new Map<number, number>();
+/**
+ * 开机后的**宽限期**（默认 5 分钟）：断电恢复时网络/aria2/transmission 可能还没就绪，
+ * 这期间任务失败不扣重试次数、稍后自动再试 —— 否则一开机就把 autoRetry 用光，
+ * 任务全变成 failed，用户只能手动一个个「恢复」（用户实测痛点）。
+ */
+const BOOT_GRACE_MS = Math.max(0, Number(process.env.BOOT_GRACE_SEC ?? 600) * 1000);
+const BOOT_AT = Date.now();
+export function inBootGrace(now = Date.now()): boolean {
+  return BOOT_GRACE_MS > 0 && now - BOOT_AT < BOOT_GRACE_MS;
+}
 export function retryNotBeforeOf(taskId: number): number {
   return retryNotBefore.get(taskId) ?? 0;
 }
@@ -59,11 +69,14 @@ function failTask(task: TaskWithPayload, message: string): void {
   // BT：错误信息可能来自文件系统/子进程，里面会带种子名或内容文件名 → 进日志前先脱敏
   // （任务表里的 error 字段照旧保留原文，界面要能看到真正的原因）
   const logMessage = task.module === 'transmission' ? hideText(message) : message;
-  if (!isPermanentError(message) && retryCount < settings.autoRetry) {
+  const grace = inBootGrace();
+  if (!isPermanentError(message) && (grace || retryCount < settings.autoRetry)) {
+    if (grace) retryNotBefore.set(task.id, Date.now() + 60_000);
     tasksRepo.update(task.id, {
       status: 'waiting',
-      retryCount: retryCount + 1,
-      error: `${message}（第 ${retryCount + 1} 次重试）`,
+      // 宽限期内失败不扣次数（网络/守护进程还没就绪，不是任务本身的问题）
+      retryCount: grace ? retryCount : retryCount + 1,
+      error: grace ? `开机初始化中，稍后自动重试：${message}` : `${message}（第 ${retryCount + 1} 次重试）`,
       speedBps: 0,
     });
     const throttled = message.includes(THROTTLE_RETRY_MARK);
@@ -376,6 +389,30 @@ export async function recoverTasks(): Promise<void> {
   // 卡在归档/加密中间态的任务交给流水线继续处理
   const pipelineTasks = tasksRepo.byStatus(['archiving', 'encrypting']);
   if (pipelineTasks.length) logger.info(`${pipelineTasks.length} 个任务在流水线中间态，已交给流水线继续`);
+
+  // ⚠️ 断电/重启后**自动恢复失败任务**（用户要求：不用再手动「其它任务 → 全部恢复」）：
+  //    上次断电后失败的多是"网络/守护进程没就绪"这类可恢复错误；
+  //    真正永久的（URL 格式错、没有视频、种子不存在…）不折腾，保持 failed。
+  const failed = tasksRepo.byStatus(['failed']) as TaskWithPayload[];
+  let autoResumed = 0;
+  for (const task of failed) {
+    if (isPermanentError(task.error ?? '')) continue;
+    retryNotBefore.delete(task.id);
+    tasksRepo.update(task.id, {
+      status: 'waiting',
+      error: null,
+      progress: 0,
+      speedBps: 0,
+      downloadedBytes: 0,
+      retryCount: 0,
+      finishedAt: null,
+    });
+    emit(task.id);
+    autoResumed += 1;
+  }
+  if (autoResumed > 0) {
+    logger.mark('BOOT', `断电/重启后自动恢复 ${autoResumed} 个失败任务（重新排队，不用手动「全部恢复」）`);
+  }
 }
 
 let lastTickSummary = '';

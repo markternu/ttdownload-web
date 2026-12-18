@@ -43,6 +43,8 @@ export function setupRuntime(extra = {}) {
   process.env.WEB_AUTH_USER = '';
   process.env.WEB_AUTH_PASSWORD = '';
   process.env.WEB_SESSION_SECRET = '';
+  // 开机宽限期默认关闭（用例里要测的会显式传 BOOT_GRACE_SEC）
+  process.env.BOOT_GRACE_SEC = '0';
   // 真实机器上可能装了 aria2/transmission，别让它们影响"本机服务"判定
   process.env.TRANSMISSION_RPC_PORT = process.env.TRANSMISSION_RPC_PORT || '9091';
   if (extra.env) Object.assign(process.env, extra.env);
