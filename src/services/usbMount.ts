@@ -527,9 +527,17 @@ let lastEjectedDevice: string | null = null;
 export async function ejectUsbAsync(): Promise<UsbState> {
   const s = await getUsbStateAsync();
   if (!s.mounted) return s;
+  if (copyRunning) {
+    // 正在拷贝时不要推：强行推/拔会把文件写坏，也会让 U 盘卡死
+    return { ...s, lastError: '正在拷贝文件到 U 盘，请等文件页显示「已在 U 盘」后再点推出（强行拔盘可能损坏文件）' };
+  }
   const mp = s.mountpoint ?? MOUNT_DIR;
   try {
-    await execFileP('sync', [], { timeout: 60000 });
+    // ⚠️ 只刷 **U 盘这个文件系统**（sync -f <挂载点>）。
+    //    以前用全局 sync：会把 SD 卡的脏数据也一起刷 —— SD 上有几十 GB 下载/日志时，
+    //    sync 能卡几分钟，整机 I/O 被拖死（SSH 登录都 reset），这就是 2026-12-21 事故的放大器。
+    //    umount 本身也会把该文件系统刷干净，所以 sync -f 失败也不影响。
+    await execFileP('sync', ['-f', mp], { timeout: 30000 }).catch(() => undefined);
     await execFileP('umount', [mp], { timeout: 60000 });
     lastEjectedDevice = s.device ?? null;
     logger.child('usb').mark('USB', `已弹出外部盘 ${s.device}（${mp}）`);
@@ -544,7 +552,7 @@ export function ejectUsb(): UsbState {
   if (!s.mounted) return s;
   const mp = s.mountpoint ?? MOUNT_DIR;
   try {
-    execFileSync('sync', { timeout: 30000 });
+    execFileSync('sync', ['-f', mp], { timeout: 30000 }); // 只刷 U 盘，别全局 sync
     // ⚠️ 用**实际挂载点**卸载：U 盘可能被系统 udisks2 自动挂到 /media/xxx，而不是 /mnt/usb
     execFileSync('umount', [mp], { timeout: 30000 });
     lastEjectedDevice = s.device ?? null; // 记住刚弹出的盘：后台巡检别再把它自动挂回去
@@ -579,6 +587,9 @@ class ThrottleStream extends Transform {
 }
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+/** 是否有一轮成品拷贝正在跑（推出时要检查：拷贝中不要推） */
+let copyRunning = false;
 
 
 /** 续传前校验：.part 末尾 64KB 必须和源文件同偏移内容一致，否则丢弃重拷（防半截脏数据） */
@@ -756,8 +767,6 @@ export function usbCopyProgress(fileId: number): { copiedBytes: number; totalByt
  *   · 写库完成但还没删源 → 两边都有，记录已是 on_usb=1，下次不会重复搬（残留源文件由垃圾扫描报告）。
  *   · 任何一步失败 **都不删源文件**，下次巡检自动重试。
  */
-let copyRunning = false;
-
 export async function offloadToDir(destDir: string, srcDir = config.dirs.consumer): Promise<{ moved: number; bytes: number }> {
   // 防重入：拷几 GB 时可能跨好几个 10 秒巡检，不能让两轮同时拷同一个文件
   if (copyRunning) return { moved: 0, bytes: 0 };
