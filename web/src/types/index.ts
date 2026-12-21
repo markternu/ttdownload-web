@@ -336,6 +336,40 @@ export interface Stats {
   recentTasks: Task[]
 }
 
+export interface BtTorrentBrief {
+  id: number
+  status: number
+  statusText: string
+  error: number
+  errorString: string
+  /** 界面直接用的一句话状态（有错误时为「错误：xxx」） */
+  stateText: string
+  percentDone: number
+  rateDownload: number
+  eta: number
+  totalSize: number
+  leftUntilDone: number
+  peersConnected: number
+}
+
+export interface BtTorrentFileDetail {
+  index: number
+  name: string
+  length: number
+  bytesCompleted: number
+  wanted: boolean
+}
+
+export interface BtTorrentDetail extends BtTorrentBrief {
+  files: BtTorrentFileDetail[]
+}
+
+export interface BtSeedDetail {
+  seed: SeedItem
+  task: { id: number; status: string; error?: string | null; progress: number; speedBps: number } | null
+  torrent: BtTorrentDetail | null
+}
+
 export interface SeedItem {
   id: number
   name: string // 种子文件名
@@ -345,6 +379,8 @@ export interface SeedItem {
   fileCount: number // 选中的文件数
   taskId?: number | null
   error?: string | null
+  /** 实时带上 transmission(9091) 的状态 */
+  bt?: BtTorrentBrief | null
 }
 
 export interface SystemDisk {

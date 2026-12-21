@@ -290,6 +290,149 @@ interface TorrentInfo {
   hashString?: string;
 }
 
+/* ------------------------------------------------------------------ */
+/*  transmission 任务实时状态 / 详情 / 文件勾选（给网页对齐 9091 用）        */
+/* ------------------------------------------------------------------ */
+
+export const BT_STATUS_TEXT: Record<number, string> = {
+  0: '已暂停',
+  1: '等待校验',
+  2: '正在校验',
+  3: '排队等待下载',
+  4: '正在下载',
+  5: '排队等待做种',
+  6: '正在做种',
+};
+
+export interface TorrentBrief {
+  id: number;
+  status: number;
+  statusText: string;
+  error: number;
+  errorString: string;
+  /** 给界面直接用的一句话状态（有错误时是「错误：xxx」） */
+  stateText: string;
+  percentDone: number;
+  rateDownload: number;
+  eta: number;
+  totalSize: number;
+  leftUntilDone: number;
+  peersConnected: number;
+}
+
+export interface TorrentFileDetail {
+  index: number;
+  name: string;
+  length: number;
+  bytesCompleted: number;
+  wanted: boolean;
+}
+
+export interface TorrentDetail extends TorrentBrief {
+  files: TorrentFileDetail[];
+}
+
+function stateTextOf(status: number, error: number, errorString: string): string {
+  if (error && error !== 0) return `错误：${errorString || `错误码 ${error}`}`;
+  return BT_STATUS_TEXT[status] ?? `状态 ${status}`;
+}
+
+function briefOf(t: Record<string, unknown>): TorrentBrief {
+  const status = Number(t.status ?? 0);
+  const error = Number(t.error ?? 0);
+  const errorString = String(t.errorString ?? '');
+  return {
+    id: Number(t.id ?? 0),
+    status,
+    statusText: BT_STATUS_TEXT[status] ?? `状态 ${status}`,
+    error,
+    errorString,
+    stateText: stateTextOf(status, error, errorString),
+    percentDone: Number(t.percentDone ?? 0),
+    rateDownload: Number(t.rateDownload ?? 0),
+    eta: Number(t.eta ?? 0),
+    totalSize: Number(t.totalSize ?? 0),
+    leftUntilDone: Number(t.leftUntilDone ?? 0),
+    peersConnected: Number(t.peersConnected ?? 0),
+  };
+}
+
+/** 批量取种子的实时状态（找不到/transmission 不通 → 返回空 map，页面不至于报错） */
+export async function torrentBriefs(ids: number[]): Promise<Map<number, TorrentBrief>> {
+  const out = new Map<number, TorrentBrief>();
+  const uniq = [...new Set(ids.map((n) => Number(n)).filter((n) => n > 0))];
+  if (!uniq.length) return out;
+  try {
+    const client = transmissionClient();
+    if (!(await client.ping())) return out;
+    const info = await client.call<{ torrents: Record<string, unknown>[] }>('torrent-get', {
+      ids: uniq,
+      fields: ['id', 'status', 'error', 'errorString', 'percentDone', 'rateDownload', 'eta', 'totalSize', 'leftUntilDone', 'peersConnected'],
+    });
+    for (const t of info.torrents ?? []) {
+      const b = briefOf(t);
+      if (b.id) out.set(b.id, b);
+    }
+  } catch {
+    /* transmission 不通就返回空 */
+  }
+  return out;
+}
+
+/** 单个种子详情（含每个文件的大小/已下载/是否勾选） */
+export async function torrentDetail(id: number): Promise<TorrentDetail | null> {
+  try {
+    const client = transmissionClient();
+    if (!(await client.ping())) return null;
+    const info = await client.call<{ torrents: Record<string, unknown>[] }>('torrent-get', {
+      ids: [id],
+      fields: ['id', 'status', 'error', 'errorString', 'percentDone', 'rateDownload', 'eta', 'totalSize', 'leftUntilDone', 'peersConnected', 'files', 'wanted'],
+    });
+    const t = info.torrents?.[0];
+    if (!t) return null;
+    const files = Array.isArray(t.files) ? (t.files as Record<string, unknown>[]) : [];
+    const wanted = Array.isArray(t.wanted) ? (t.wanted as unknown[]).map((n) => n !== 0 && n !== false) : [];
+    const brief = briefOf(t);
+    return {
+      ...brief,
+      files: files.map((f, i) => ({
+        index: i,
+        name: String(f.name ?? ''),
+        length: Number(f.length ?? 0),
+        bytesCompleted: Number(f.bytesCompleted ?? 0),
+        wanted: wanted.length ? Boolean(wanted[i]) : true,
+      })),
+    };
+  } catch {
+    return null;
+  }
+}
+
+/** 按勾选结果设置下载哪些文件（至少保留 1 个） */
+export async function setTorrentFilesWanted(id: number, wantedIdx: number[]): Promise<void> {
+  const client = transmissionClient();
+  const info = await client.call<{ torrents: Record<string, unknown>[] }>('torrent-get', {
+    ids: [id],
+    fields: ['id', 'files'],
+  });
+  const t = info.torrents?.[0];
+  if (!t) throw new Error('transmission 中找不到该种子');
+  const files = Array.isArray(t.files) ? t.files : [];
+  const want = [...new Set(wantedIdx.map((n) => Number(n)))].filter((i) => Number.isInteger(i) && i >= 0 && i < files.length).sort((a, b) => a - b);
+  if (!want.length) throw new Error('至少要保留一个文件');
+  const unwanted = files.map((_, i) => i).filter((i) => !want.includes(i));
+  if (unwanted.length) await client.call('torrent-set', { ids: [id], 'files-unwanted': unwanted });
+  await client.call('torrent-set', { ids: [id], 'files-wanted': want });
+}
+
+/** 直接开/停 transmission 里的种子（相当于 9091 上的 Start / Pause） */
+export async function torrentStartStop(id: number, action: 'start' | 'stop'): Promise<void> {
+  const client = transmissionClient();
+  await client.call(action === 'start' ? 'torrent-start' : 'torrent-stop', { ids: [id] });
+}
+
+const autoStartAt = new Map<number, number>();
+
 export const transmissionModule: ModuleAdapter = {
   id: 'transmission',
 
@@ -463,6 +606,17 @@ export const transmissionModule: ModuleAdapter = {
       return { error: `transmission 查询失败: ${(e as Error).message}` };
     }
     if (!torrent) return { error: 'transmission 中找不到该任务（可能被外部删除）' };
+
+    // 用户要求「下载中就得一直下载」：任务在网页是 downloading，但 transmission 里是 Paused（状态 0）
+    // → 自动 torrent-start 拉回来（60 秒内最多重试一次，避免死循环）。
+    if (torrent.status === 0 && task.status === 'downloading') {
+      const last = autoStartAt.get(task.id) ?? 0;
+      if (Date.now() - last > 60_000) {
+        autoStartAt.set(task.id, Date.now());
+        await client.call('torrent-start', { ids: [torrentId] }).catch(() => undefined);
+        logger.child('transmission').mark('BT_RESUME', `任务 #${task.id} 在 transmission 里是 Paused，但网页状态是下载中 → 已自动恢复下载`);
+      }
+    }
 
     const progress = Math.min(100, (torrent.percentDone ?? 0) * 100);
     const speed = torrent.rateDownload ?? 0;

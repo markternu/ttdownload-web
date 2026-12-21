@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { ArrowLeft, Loader2, RefreshCw, Trash2 } from 'lucide-react'
 import { api } from '../lib/api'
-import { formatBytes } from '../lib/format'
+import { formatBytes, formatSpeed } from '../lib/format'
 import {
   Badge,
   Button,
@@ -12,10 +12,12 @@ import {
   EmptyState,
   ErrorState,
   LoadingBlock,
+  ProgressBar,
   Table,
 } from '../components/ui'
 import type { Column } from '../components/ui'
 import { useToast } from '../context/ToastContext'
+import { BtSeedDetailModal } from '../components/bt/BtSeedDetailModal'
 import type { SeedItem } from '../types'
 
 /**
@@ -54,6 +56,7 @@ export default function BtQueuedPage() {
   const [pending, setPending] = useState(false)
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [bulkOpen, setBulkOpen] = useState(false)
+  const [detailId, setDetailId] = useState<number | null>(null)
 
   const load = useCallback(async (silent = false) => {
     if (!silent) setLoading(true)
@@ -187,9 +190,14 @@ export default function BtQueuedPage() {
       header: '种子',
       render: (seed) => (
         <div className="min-w-0">
-          <p className="truncate text-sm font-medium text-slate-800 dark:text-slate-100" title={seed.name}>
+          <button
+            type="button"
+            className="block max-w-full truncate text-left text-sm font-medium text-slate-800 hover:text-brand-600 hover:underline dark:text-slate-100 dark:hover:text-brand-400"
+            title={`${seed.name}（点击看详情/勾选文件）`}
+            onClick={() => setDetailId(seed.id)}
+          >
             {seed.name}
-          </p>
+          </button>
           <p className="mt-0.5 truncate text-[11px] text-slate-400" title={seed.path}>
             {seed.path}
           </p>
@@ -200,9 +208,34 @@ export default function BtQueuedPage() {
       key: 'status',
       header: '状态',
       render: (seed) => {
+        if (seed.bt) {
+          const t = seed.bt
+          if (t.error) return <Badge tone="danger">{t.stateText}</Badge>
+          if (t.status === 0 && seed.status === 'queued') return <Badge tone="neutral">排队中（等待开始）</Badge>
+          if (t.status === 0) return <Badge tone="warning">已暂停</Badge>
+          if (t.status === 4) return <Badge tone="brand">正在下载</Badge>
+          if (t.status === 6) return <Badge tone="success">正在做种</Badge>
+          if (t.status === 1 || t.status === 2) return <Badge tone="warning">{t.statusText}</Badge>
+          return <Badge tone="neutral">{t.stateText}</Badge>
+        }
         const m = STATUS_META[seed.status] ?? { label: seed.status, tone: 'neutral' as const }
         return <Badge tone={m.tone}>{m.label}</Badge>
       },
+    },
+    {
+      key: 'progress',
+      header: '进度',
+      render: (seed) =>
+        seed.bt ? (
+          <div className="w-28">
+            <ProgressBar value={seed.bt.percentDone * 100} size="sm" />
+            <span className="text-[11px] tabular-nums text-slate-400">
+              {Math.round(seed.bt.percentDone * 1000) / 10}% · {formatSpeed(seed.bt.rateDownload)}
+            </span>
+          </div>
+        ) : (
+          <span className="text-xs text-slate-400">—</span>
+        ),
     },
     {
       key: 'size',
@@ -222,7 +255,10 @@ export default function BtQueuedPage() {
       key: 'actions',
       header: '',
       render: (seed) => (
-        <div className="flex justify-end">
+        <div className="flex justify-end gap-1">
+          <Button size="sm" variant="outline" onClick={() => setDetailId(seed.id)}>
+            详情
+          </Button>
           <Button
             size="sm"
             variant="ghost"
@@ -398,6 +434,7 @@ export default function BtQueuedPage() {
         }}
         onConfirm={() => void handleBulkDelete()}
       />
+      <BtSeedDetailModal seedId={detailId} onClose={() => setDetailId(null)} onChanged={() => void load(true)} />
     </div>
   )
 }

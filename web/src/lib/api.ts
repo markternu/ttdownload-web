@@ -373,6 +373,17 @@ export const api = {
       results?: { id: number; ok: boolean; message?: string; taskId?: number }[]
     }>('/api/bt/seeds/actions', jsonBody({ ids, action })),
 
+  /** 种子详情（transmission 里每个文件的大小/已下/是否勾选） */
+  btSeedDetail: (id: number) => request<import('../types').BtSeedDetail>(`/api/bt/seeds/${id}`),
+
+  /** 勾选要下载的文件（没勾的会从下载里去掉；至少保留 1 个） */
+  btSeedSetFiles: (id: number, wanted: number[]) =>
+    request<{ ok: boolean; detail: import('../types').BtTorrentDetail | null }>(`/api/bt/seeds/${id}/files`, jsonBody({ wanted })),
+
+  /** 开始 / 暂停这个种子的下载（相当于 9091 上的 Start / Pause） */
+  btSeedAction: (id: number, action: 'start' | 'stop') =>
+    request<{ ok: boolean; torrent: import('../types').BtTorrentDetail | null }>(`/api/bt/seeds/${id}/action`, jsonBody({ action })),
+
   btStatus: () => request<BtStatus>('/api/bt/status'),
 
   /** BT 出清：预览（dry-run，不修改任何数据） */

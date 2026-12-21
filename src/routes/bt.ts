@@ -6,12 +6,22 @@ import { config } from '../core/config';
 import { seedsRepo, tasksRepo } from '../core/db';
 import { kickScheduler } from '../core/scheduler';
 import { logger } from '../core/logger';
-import { enqueueSeed, registerPendingSeeds, scanZipUploads, transmissionClient } from '../modules/transmission';
+import {
+  enqueueSeed,
+  registerPendingSeeds,
+  scanZipUploads,
+  setTorrentFilesWanted,
+  torrentBriefs,
+  torrentDetail,
+  torrentStartStop,
+  transmissionClient,
+} from '../modules/transmission';
 import { runBtEvict, reviveTimedOutBt } from '../services/btEvict';
 import { transmissionRpc } from '../services/settings';
 import { disableBtProxy, enableBtProxy, getBtProxyStatus, originFromRequest, previewBtProxy } from '../services/btProxy';
 import { asyncHandler, badRequest, notFound } from '../utils/http';
-import { maskFields } from '../services/mask';
+import { maskFields, maskName, showFileNames } from '../services/mask';
+import type { TaskWithPayload } from '../modules/types';
 
 export const btRouter = Router();
 
@@ -49,11 +59,115 @@ btRouter.post(
   }),
 );
 
-btRouter.get('/seeds', (_req, res) => {
-  registerPendingSeeds();
-  // 隐私开关：隐藏时种子名统一显示 ****
-  res.json({ items: maskFields(seedsRepo.all() as unknown as Record<string, unknown>[], ['name']) });
-});
+btRouter.get(
+  '/seeds',
+  asyncHandler(async (_req, res) => {
+    registerPendingSeeds();
+    const seeds = seedsRepo.all();
+    // 实时带上 transmission(9091) 的状态：Paused / Error: No data found / Downloading / Seeding…
+    const torrentIds: number[] = [];
+    const torrentOfSeed = new Map<number, number>();
+    for (const seed of seeds) {
+      if (!seed.taskId) continue;
+      const task = tasksRepo.get(seed.taskId) as { payload?: Record<string, unknown> } | null;
+      const tid = Number((task?.payload ?? {}).torrentId ?? 0);
+      if (tid) {
+        torrentIds.push(tid);
+        torrentOfSeed.set(seed.id, tid);
+      }
+    }
+    const briefs = await torrentBriefs(torrentIds);
+    const items = seeds.map((seed) => {
+      const tid = torrentOfSeed.get(seed.id) ?? 0;
+      return { ...seed, bt: tid ? briefs.get(tid) ?? null : null };
+    });
+    // 隐私开关：隐藏时种子名统一显示 ****（bt 里不含名字）
+    res.json({ items: maskFields(items as unknown as Record<string, unknown>[], ['name']) });
+  }),
+);
+
+/** 种子详情：transmission 里每个文件的大小/已下/是否勾选（相当于 9091 的点进去看详情） */
+btRouter.get(
+  '/seeds/:id',
+  asyncHandler(async (req, res) => {
+    const seed = seedsRepo.get(Number(req.params.id));
+    if (!seed) throw notFound('种子不存在');
+    const task = seed.taskId ? (tasksRepo.get(seed.taskId) as TaskWithPayload | null) : null;
+    const torrentId = Number(((task?.payload ?? {}) as Record<string, unknown>).torrentId ?? 0);
+    const torrent = torrentId ? await torrentDetail(torrentId) : null;
+    const mask = !showFileNames();
+    res.json({
+      seed: { ...seed, name: mask ? maskName(seed.name) : seed.name },
+      task: task
+        ? {
+            id: task.id,
+            status: task.status,
+            error: task.error,
+            progress: task.progress,
+            speedBps: task.speedBps,
+          }
+        : null,
+      torrent: torrent
+        ? {
+            ...torrent,
+            files: torrent.files.map((f) => ({ ...f, name: mask ? maskName(f.name) : f.name })),
+          }
+        : null,
+    });
+  }),
+);
+
+/** 勾选要下载的文件（transmission: files-wanted / files-unwanted） */
+btRouter.post(
+  '/seeds/:id/files',
+  asyncHandler(async (req, res) => {
+    const seed = seedsRepo.get(Number(req.params.id));
+    if (!seed) throw notFound('种子不存在');
+    const task = seed.taskId ? (tasksRepo.get(seed.taskId) as TaskWithPayload | null) : null;
+    const torrentId = Number(((task?.payload ?? {}) as Record<string, unknown>).torrentId ?? 0);
+    if (!torrentId) throw badRequest('该种子还没有进入 transmission（尚未开始下载）');
+    const wanted = Array.isArray(req.body?.wanted) ? (req.body.wanted as unknown[]).map((n) => Number(n)) : [];
+    if (!wanted.length) throw badRequest('至少要保留一个文件');
+    await setTorrentFilesWanted(torrentId, wanted);
+    const detail = await torrentDetail(torrentId);
+    if (detail) {
+      const kept = detail.files.filter((f) => wanted.includes(f.index));
+      const selectedBytes = kept.reduce((sum, f) => sum + f.length, 0);
+      const payload = (tasksRepo.get(task!.id as number) as { payload?: Record<string, unknown> } | null)?.payload ?? {};
+      tasksRepo.update(Number(task!.id), {
+        expectBytes: selectedBytes,
+        payload: { ...payload, selectedBytes },
+      });
+      seedsRepo.update(seed.id, { sizeBytes: selectedBytes, fileCount: kept.length });
+    }
+    res.json({ ok: true, detail });
+  }),
+);
+
+/** 开始 / 暂停这个种子的下载（相当于 9091 上的 Start / Pause） */
+btRouter.post(
+  '/seeds/:id/action',
+  asyncHandler(async (req, res) => {
+    const seed = seedsRepo.get(Number(req.params.id));
+    if (!seed) throw notFound('种子不存在');
+    const action = String(req.body?.action ?? '');
+    if (action !== 'start' && action !== 'stop') throw badRequest('未知操作（只支持 start / stop）');
+    const task = seed.taskId ? (tasksRepo.get(seed.taskId) as TaskWithPayload | null) : null;
+    const torrentId = Number(((task?.payload ?? {}) as Record<string, unknown>).torrentId ?? 0);
+    if (!torrentId) throw badRequest('该种子还没有进入 transmission（尚未开始下载）');
+    await torrentStartStop(torrentId, action);
+    if (task && ['waiting', 'parsing', 'downloading', 'paused', 'failed'].includes(task.status)) {
+      const payload = (task.payload ?? {}) as Record<string, unknown>;
+      if (action === 'start') {
+        tasksRepo.update(task.id, { status: 'downloading', error: null, payload: { ...payload, pausedBySpace: false } });
+      } else {
+        tasksRepo.update(task.id, { status: 'paused', speedBps: 0, error: null });
+      }
+      kickScheduler();
+    }
+    res.json({ ok: true, torrent: await torrentDetail(torrentId) });
+  }),
+);
 
 btRouter.post(
   '/seeds/actions',
