@@ -55,6 +55,11 @@ export function UsbCard() {
             <br />
             归档成品会自动拷贝到 {usb.mountpoint}/ttdownload/（默认<b>全速</b>拷贝；需要限速可设
             <code className="rounded bg-slate-200 px-1 dark:bg-slate-700">USB_COPY_RATE_MBPS</code>）
+            <br />
+            <span className="text-emerald-600 dark:text-emerald-400">
+              拷贝中请尽量别直接拔盘；就算没点推出就拔了也不会丢文件：源文件保留在树莓派，
+              重新插上后会自动从断点续传/补齐。
+            </span>
           </p>
           {usb.lastError ? (
             <p className="mt-1 text-[11px] leading-4 text-red-500 dark:text-red-400">{usb.lastError}</p>

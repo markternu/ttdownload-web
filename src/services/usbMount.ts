@@ -676,10 +676,29 @@ export async function copyFileAtomic(
   });
   const rs = fs.createReadStream(from, { highWaterMark: 256 * 1024, ...(start > 0 ? { start } : {}) });
   const ws = fs.createWriteStream(tmp, { flags: start > 0 ? 'a' : 'w' });
+  // 目标在 U 盘上时：每 5 秒确认目标目录还在（用户可能没推出就直接拔盘）
+  const destDir = path.dirname(to);
+  const destOnUsb = path.resolve(to).startsWith(`${path.resolve(MOUNT_DIR)}${path.sep}`);
+  let checkingMount = false;
   const watchdog = setInterval(() => {
     if (Date.now() - lastProgressAt > stallMs) {
       rs.destroy(new Error(`拷贝卡住超过 ${Math.round(stallMs / 1000)} 秒（U 盘可能拔松/失效挂载）`));
       ws.destroy(new Error('拷贝卡住'));
+      return;
+    }
+    if (destOnUsb && !checkingMount) {
+      checkingMount = true;
+      fs.promises
+        .stat(destDir)
+        .then(() => {
+          checkingMount = false;
+        })
+        .catch(() => {
+          checkingMount = false;
+          // 没推出就拔盘：立刻中止（源文件不动，重新插上会从断点续传）
+          rs.destroy(new Error('U 盘已拔出（没点推出直接拔的）。源文件安全，重新插上后会自动从断点续传'));
+          ws.destroy(new Error('U 盘已拔出'));
+        });
     }
   }, 5000);
   try {
@@ -691,6 +710,12 @@ export async function copyFileAtomic(
       await fh.close();
     }
     await fs.promises.rename(tmp, to); // 原子改名：要么没有，要么完整
+    // 落位后**再校验一次大小**（防止拔盘瞬间写到一半）：不一致就删掉这个坏文件、保留 .part，重新来过
+    const [dstStat, srcStatNow] = await Promise.all([fs.promises.stat(to), fs.promises.stat(from)]);
+    if (dstStat.size !== srcStatNow.size) {
+      await fs.promises.rm(to, { force: true }).catch(() => undefined);
+      throw new Error(`拷贝校验失败：目标 ${dstStat.size} 字节 ≠ 源 ${srcStatNow.size} 字节（U 盘可能被拔了一下）`);
+    }
     await fs.promises.rm(metaFile, { force: true }).catch(() => undefined);
   } catch (e) {
     // ⚠️ 失败时**保留** .part（下次续传），只清掉 0 字节的残渣
