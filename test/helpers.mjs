@@ -249,6 +249,8 @@ export async function startTransmissionMock({ downloadDir, torrentName = 'Demo',
         return ok('success', { version: '4.0.5-mock', ...(sessionExtra ?? {}) });
       case 'torrent-add':
         state.torrentAdds.push(args);
+        // 重新加种（mock 固定返回 id 7）→ 清掉之前"已删除"的标记
+        state.removedIds = state.removedIds.filter((x) => x !== '7');
         return ok('success', { 'torrent-added': { id: 7, name: state.name, hashString: 'abc' } });
       case 'torrent-set': {
         state.torrentSets.push(args);

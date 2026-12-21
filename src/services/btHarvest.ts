@@ -61,6 +61,8 @@ interface TorrentLite {
   hashString: string;
   percentDone: number;
   downloadDir: string;
+  /** transmission 的 addedDate（秒）；未知为 0 */
+  addedDate: number;
   files: { name: string; length: number; bytesCompleted: number }[];
 }
 
@@ -88,7 +90,7 @@ async function listTorrents(): Promise<TorrentLite[]> {
     const client = transmissionClient();
     if (!(await client.ping())) return [];
     const info = await client.call<{ torrents: Record<string, unknown>[] }>('torrent-get', {
-      fields: ['id', 'name', 'hashString', 'percentDone', 'downloadDir', 'files'],
+      fields: ['id', 'name', 'hashString', 'percentDone', 'downloadDir', 'files', 'addedDate'],
     });
     return (info.torrents ?? []).map((t) => ({
       id: Number(t.id ?? 0),
@@ -96,6 +98,7 @@ async function listTorrents(): Promise<TorrentLite[]> {
       hashString: String(t.hashString ?? ''),
       percentDone: Number(t.percentDone ?? 0),
       downloadDir: String(t.downloadDir ?? ''),
+      addedDate: Number(t.addedDate ?? 0) || 0,
       files: Array.isArray(t.files)
         ? (t.files as Record<string, unknown>[]).map((f) => ({
             name: String(f.name ?? ''),
@@ -243,6 +246,60 @@ function alreadyHarvesting(dir: string): boolean {
  * 扫一轮。
  * @param dryRun 只报告不落库（给"预览"用）
  */
+/**
+ * **历史对齐**：transmission 里已经没有对应网页任务的"孤儿种子" → 删掉（连同本地数据）。
+ *
+ * 用户场景：以前在网页里删了 BT 任务，但 transmission(9091) 里还留着（不管什么状态）。
+ * 这里按"有没有任何任务引用这个种子"判断：
+ *   · 下载任务：payload.torrentId / payload.btHash
+ *   · 发布任务：payload.harvest.torrentId / torrentHash
+ *   · 归档已完成（completed + harvestDone）的发布任务不再算引用 —— 那种情况种子本该早删了，
+ *     还留着就是历史遗留，清掉。
+ * 安全阀门：种子 addedDate 不足 5 分钟的跳过（避免和刚 torrent-add、还没来得及写库的任务抢）。
+ * 想关掉：环境变量 BT_ORPHAN_SWEEP=0。
+ */
+export async function sweepOrphanTorrents(): Promise<number> {
+  if (String(process.env.BT_ORPHAN_SWEEP ?? '1') === '0') return 0;
+  const torrents = await listTorrents();
+  if (!torrents.length) return 0;
+  const referenced = new Set<string>();
+  const all = tasksRepo.list({ pageSize: 1000 }).items as TaskWithPayload[];
+  for (const t of all) {
+    const p = (t.payload ?? {}) as Record<string, unknown>;
+    if (p.torrentId) referenced.add(String(p.torrentId));
+    if (p.btHash) referenced.add(String(p.btHash));
+    const h = p.harvest as Record<string, unknown> | undefined;
+    if (h) {
+      const done = (t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled') && Boolean(h.harvestDone);
+      if (!done) {
+        if (h.torrentId) referenced.add(String(h.torrentId));
+        if (h.torrentHash) referenced.add(String(h.torrentHash));
+      }
+    }
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const orphans = torrents.filter((t) => {
+    if (referenced.has(String(t.id))) return false;
+    if (t.hashString && referenced.has(t.hashString)) return false;
+    if (t.addedDate && nowSec - t.addedDate < 300) return false;
+    return true;
+  });
+  if (!orphans.length) return 0;
+  try {
+    const client = transmissionClient();
+    if (!(await client.ping())) return 0;
+    const ids = orphans.map((t) => t.id);
+    await client.call('torrent-remove', { ids, 'delete-local-data': true }).catch(() => undefined);
+    logger.child('bt-harvest').mark('BT_HARVEST', `历史对齐：transmission 里有 ${ids.length} 个没有对应网页任务的孤儿种子，已删除`, {
+      count: ids.length,
+    });
+    return ids.length;
+  } catch (e) {
+    logger.child('bt-harvest').warn(`历史对齐：清理孤儿种子失败：${(e as Error).message}`);
+    return 0;
+  }
+}
+
 export async function btHarvestTick({ dryRun = false } = {}): Promise<HarvestSummary> {
   const settings = getSettings();
   const maxSmall = Math.max(0, Number(settings.btSelect.smallFileMaxBytes) || 0);
@@ -591,6 +648,15 @@ export async function btHarvestTick({ dryRun = false } = {}): Promise<HarvestSum
         tasksRepo.update(t.id, { progress: 0 });
         logger.child('bt-harvest').mark('BT_HARVEST', `自愈假进度：归档/加密中的任务 #${t.id} 进度从 100 归零`);
       }
+    }
+  }
+
+  // ---------- ⑥ 历史对齐：删掉 transmission 里没有对应网页任务的孤儿种子 ----------
+  if (!dryRun) {
+    try {
+      await sweepOrphanTorrents();
+    } catch (e) {
+      logger.child('bt-harvest').warn(`历史对齐异常：${(e as Error).message}`);
     }
   }
 

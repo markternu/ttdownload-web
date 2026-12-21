@@ -347,3 +347,20 @@ test('下载完成 + 加密归档完 → BT 下载任务自动删除，transmiss
   assert.ok(mock.state.removed.some((r) => Number(r.ids[0]) === 7), 'transmission 里的种子也要删掉');
   assert.equal(fs.existsSync(dir), false, '下载文件夹也要删掉');
 });
+
+/* ---------- 历史对齐：transmission 里的孤儿种子 ---------- */
+
+test('历史对齐：transmission 里有网页早已删除的孤儿种子 → 自动清掉（连同本地数据）', async () => {
+  mock.state.torrents = [{ id: 31, name: 'OldOrphan', hashString: 'h31', percentDone: 1 }];
+  await btHarvestTick();
+  assert.ok(mock.state.removed.some((r) => Number(r.ids[0]) === 31), '没有网页任务的种子要被删掉');
+  assert.equal(mock.state.removed.find((r) => Number(r.ids[0]) === 31)?.deleteLocalData, true);
+});
+
+test('历史对齐：种子还被网页任务引用 → 不能误删', async () => {
+  mock.state.torrents = [{ id: 32, name: 'StillMine', hashString: 'h32', percentDone: 0.5 }];
+  const dt = tasksRepo.create({ module: 'transmission', title: 'StillMine', platform: 'BT' });
+  tasksRepo.update(dt.id, { status: 'downloading', payload: { torrentId: 32 } });
+  await btHarvestTick();
+  assert.equal(mock.state.removed.some((r) => Number(r.ids[0]) === 32), false, '有任务引用的种子不能删');
+});
