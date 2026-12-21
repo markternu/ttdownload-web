@@ -216,6 +216,8 @@ export async function startTransmissionMock({ downloadDir, torrentName = 'Demo',
     eta: 30,
     peersConnected: 5,
     removed: [],
+    /** torrent-remove 收到过的 id（字符串）——删掉后 torrent-get 不该再返回它 */
+    removedIds: [],
     torrents: [],
     torrentSets: [],
     torrentAdds: [],
@@ -254,10 +256,18 @@ export async function startTransmissionMock({ downloadDir, torrentName = 'Demo',
         if (Array.isArray(args['files-unwanted'])) for (const i of args['files-unwanted']) if (state.wanted[i] !== undefined) state.wanted[i] = 0;
         return ok('success', {});
       }
-      case 'torrent-remove':
+      case 'torrent-remove': {
         state.removed.push({ ids: args.ids, deleteLocalData: args['delete-local-data'] === true });
+        const removedIds = (Array.isArray(args.ids) ? args.ids : [args.ids]).map(String);
+        for (const id of removedIds) if (!state.removedIds.includes(id)) state.removedIds.push(id);
+        if (Array.isArray(state.torrents)) {
+          state.torrents = state.torrents.filter(
+            (t) => !removedIds.includes(String(t.id)) && !removedIds.includes(String(t.hashString ?? '')),
+          );
+        }
         state.running = false;
         return ok('success', {});
+      }
       case 'torrent-start':
         state.running = true;
         if (Array.isArray(args.ids)) state.started.push(...args.ids);
@@ -269,8 +279,9 @@ export async function startTransmissionMock({ downloadDir, torrentName = 'Demo',
       case 'torrent-get': {
         // 支持直接给一组"命名种子"（扫货测试要用多个不同名字的种子）
         if (Array.isArray(state.torrents) && state.torrents.length) {
+          const want = Array.isArray(args.ids) ? new Set(args.ids.map(String)) : null;
           return ok('success', {
-            torrents: state.torrents.map((t) => ({
+            torrents: state.torrents.filter((t) => !want || want.has(String(t.id)) || want.has(String(t.hashString ?? ''))).map((t) => ({
               id: t.id,
               name: t.name,
               hashString: t.hashString ?? 'h',
@@ -291,6 +302,8 @@ export async function startTransmissionMock({ downloadDir, torrentName = 'Demo',
         }
         const complete = state.complete;
         const percentDone = complete ? 1 : state.percent;
+        // 已经 torrent-remove 掉的默认种子（id 7）不再返回
+        if (state.removedIds.includes('7')) return ok('success', { torrents: [] });
         return ok('success', {
           torrents: [
             {

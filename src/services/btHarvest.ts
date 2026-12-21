@@ -438,20 +438,39 @@ export async function btHarvestTick({ dryRun = false } = {}): Promise<HarvestSum
 
     summary.finished += 1;
 
-    // 3a) 先删 transmission 任务（否则文件没了它会重新校验/重下）
+    // 3a) 先删 transmission 任务（否则文件没了它会重新校验/重下），并**确认真的删掉了**
+    //     （用户要求两边对齐：9091 那边不许还留着这个种子；没删掉就下一轮再试）
+    let torrentGone = true;
     if (h.torrentId || h.torrentHash) {
       try {
         const client = transmissionClient();
         if (await client.ping()) {
           const ids: (number | string)[] = h.torrentId ? [h.torrentId] : [String(h.torrentHash)];
           await client.call('torrent-remove', { ids, 'delete-local-data': false }).catch(() => undefined);
-          // torrentName 可能是异常/多段的名字 → 用深层隐藏，别只砍最后一段
-          logger.child('bt-harvest').mark('BT_HARVEST', `已从 transmission 移除任务：${hidePathDeep(h.torrentName ?? h.torrentHash ?? '')}`, { ids });
+          const check = await client
+            .call<{ torrents?: { id: number }[] }>('torrent-get', { ids, fields: ['id'] })
+            .catch(() => null);
+          const remaining = check?.torrents?.length ?? 0;
+          if (remaining > 0) {
+            torrentGone = false;
+            logger.child('bt-harvest').warn(
+              `transmission 里该种子还在（${remaining} 个），本轮不清理、下一轮再删：${hidePathDeep(h.torrentName ?? h.torrentHash ?? '')}`,
+              { ids },
+            );
+          } else {
+            // torrentName 可能是异常/多段的名字 → 用深层隐藏，别只砍最后一段
+            logger.child('bt-harvest').mark('BT_HARVEST', `已从 transmission 移除任务：${hidePathDeep(h.torrentName ?? h.torrentHash ?? '')}`, { ids });
+          }
+        } else {
+          torrentGone = false;
+          logger.child('bt-harvest').warn('transmission RPC 不可用，本轮不清理（下一轮再删种子/目录）');
         }
       } catch (e) {
+        torrentGone = false;
         logger.child('bt-harvest').warn(`移除 transmission 任务失败：${hideText((e as Error).message)}`);
       }
     }
+    if (!torrentGone) continue; // 种子还没删掉 → 不删目录、不置 harvestDone，下一轮重试
 
     // 3b) 再删掉对应的文件夹（只删这一个种子自己的目录，走白名单安全检查）
     //     "目录还有别的任务在用"的情况已经在 3-0b 提前挡掉了
@@ -462,27 +481,26 @@ export async function btHarvestTick({ dryRun = false } = {}): Promise<HarvestSum
       if (freed > 0) bus.emitSpaceFreed({ bytes: freed, reason: 'bt-harvest', detail: { taskId: t.id } });
     }
 
-    // 3c) 下载任务收尾
+    // 3c) 下载任务收尾：用户要求**下载完成 + 加密归档完**之后，BT 下载任务直接删掉
+    //     （transmission 里的种子在 3a 已确认删除；这里删网页这边的任务记录）
     if (h.downloadTaskId) {
       const dt = tasksRepo.get(Number(h.downloadTaskId)) as TaskWithPayload | null;
       const tor = dt ? torrents.find((t) => t.id === Number(((dt.payload ?? {}) as Record<string, unknown>).torrentId ?? 0)) : undefined;
       if (dt && tor && tor.percentDone < 1) {
-        // 种子还在下：绝不能标 100%（网页会假 100%，transmission 里却没下完）
-        taskLog(Number(h.downloadTaskId)).warn('种子仍在下载中（percentDone<1），暂不把下载任务标完成');
-      } else if (dt && !['completed', 'failed', 'cancelled'].includes(dt.status)) {
-        tasksRepo.update(Number(h.downloadTaskId), {
-          status: 'completed',
-          progress: 100,
-          speedBps: 0,
-          finishedAt: new Date().toISOString(),
-          error: null,
-          payload: { ...((dt.payload ?? {}) as Record<string, unknown>), harvestedAt: new Date().toISOString() },
-        });
+        // 种子还在下：绝不能删任务/标 100%（网页会假 100%，transmission 里却没下完）
+        taskLog(Number(h.downloadTaskId)).warn('种子仍在下载中（percentDone<1），暂不收尾下载任务');
+      } else if (dt) {
         // 种子记录也要收尾：以前只写 queued/downloading/failed，'done' 从来没被写过，
         // 界面上种子永远显示"下载中"、按钮永久禁用。
         const seedId = Number((dt.payload ?? {}).seedId ?? 0);
         if (seedId) seedsRepo.update(seedId, { status: 'done' });
-        taskLog(Number(h.downloadTaskId)).mark('BT_HARVEST', `货物已被扫走、文件夹与 transmission 任务已清理，任务收尾`);
+        tasksRepo.delete(Number(h.downloadTaskId));
+        bus.emit('task', { id: Number(h.downloadTaskId), deleted: true });
+        logger.child('bt-harvest').mark(
+          'BT_HARVEST',
+          `归档完成：BT 下载任务 #${dt.id} 已删除（transmission 种子也已移除）`,
+          { taskId: dt.id },
+        );
       }
     }
 

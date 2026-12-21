@@ -11,7 +11,7 @@ import { handoffToArchive } from '../services/pipeline';
 import { HIDDEN_NAME, hideText } from '../services/btAnon';
 import { aria2Module } from '../modules/aria2';
 import { THROTTLE_RETRY_MARK } from '../modules/webvideo';
-import { transmissionModule } from '../modules/transmission';
+import { transmissionClient, transmissionModule } from '../modules/transmission';
 import { webvideoModule } from '../modules/webvideo';
 import type { ModuleAdapter, PollResult, TaskWithPayload } from '../modules/types';
 import type { ModuleId, Task, TaskStatus } from '../types';
@@ -546,7 +546,53 @@ export function retryTask(taskId: number): void {
   kickScheduler();
 }
 
-export function deleteTask(taskId: number): void {
+/**
+ * 删除任务：除了删本地记录，**同步删掉 transmission / aria2 那边的任务**
+ *（用户要求两边对齐：这边删了，9091 那边不许还留着，不管它是什么状态）。
+ */
+export async function deleteTask(taskId: number): Promise<void> {
+  const task = tasksRepo.get(taskId) as TaskWithPayload | null;
+  if (task) {
+    const payload = (task.payload ?? {}) as Record<string, unknown>;
+    try {
+      if (task.module === 'transmission') {
+        const torrentId = Number(payload.torrentId ?? 0);
+        const torrentHash = String(payload.btHash ?? '');
+        if (torrentId || torrentHash) {
+          // 有归档任务正在用这个种子的文件 → 只删种子、不删本地数据（否则归档会失败）；
+          // 否则连下载数据一起删（任务都删了，别留垃圾占空间）。
+          const inFlightPublish = (
+            tasksRepo.list({
+              modules: ['transmission'],
+              statuses: ['waiting', 'parsing', 'archiving', 'encrypting'],
+              pageSize: 500,
+            }).items as TaskWithPayload[]
+          ).some(
+            (t) =>
+              Number((((t.payload ?? {}) as Record<string, unknown>).harvest as Record<string, unknown> | undefined)?.torrentId ?? 0) ===
+              torrentId,
+          );
+          const client = transmissionClient();
+          if (await client.ping()) {
+            await client
+              .call('torrent-remove', {
+                ids: torrentId ? [torrentId] : [torrentHash],
+                'delete-local-data': !inFlightPublish,
+              })
+              .catch(() => undefined);
+            logger.child('scheduler').mark('TASK_STATE', `删除任务 #${taskId}：已同步删除 transmission 里的种子`, {
+              torrentId: torrentId || undefined,
+              deleteLocalData: !inFlightPublish,
+            });
+          }
+        }
+      } else if (task.module === 'aria2') {
+        if (payload.gid) await aria2Module?.cancel(task).catch(() => undefined);
+      }
+    } catch {
+      /* 远程删除失败不阻塞本地删除 */
+    }
+  }
   tasksRepo.delete(taskId);
   bus.emit('task', { id: taskId, deleted: true });
 }

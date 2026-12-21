@@ -306,3 +306,44 @@ test('自愈：还在归档的任务 progress=100（历史遗留）→ 归零', 
   await btHarvestTick();
   assert.equal(tasksRepo.get(t.id).progress, 0);
 });
+
+/* ---------- 两边对齐：网页删任务 / 归档完成 → transmission 也要删 ---------- */
+
+test('删除网页里的 BT 任务 → transmission 里对应种子同步删除（completed 状态也要删）', async () => {
+  const { deleteTask } = await import('../dist/core/scheduler.js');
+  mock.state.torrents = [{ id: 21, name: 'Gone', hashString: 'h21', percentDone: 0.3 }];
+  const dt = tasksRepo.create({ module: 'transmission', title: 'Gone', platform: 'BT' });
+  tasksRepo.update(dt.id, {
+    status: 'completed',
+    progress: 100,
+    finishedAt: new Date().toISOString(),
+    payload: { torrentId: 21 },
+  });
+
+  await deleteTask(dt.id);
+  assert.equal(tasksRepo.get(dt.id), null, '网页任务要删掉');
+  assert.ok(mock.state.removed.some((r) => Number(r.ids[0]) === 21), 'transmission 里对应种子也要删掉');
+});
+
+test('下载完成 + 加密归档完 → BT 下载任务自动删除，transmission 种子也删', async () => {
+  const dir = path.join(completeDir, 'Demo');
+  writeFile(path.join(dir, 'movie.mp4'), 50);
+  mock.state.torrents = [{ id: 7, name: 'Demo', hashString: 'h1', percentDone: 1 }];
+  const dt = tasksRepo.create({
+    module: 'transmission',
+    title: 'Demo',
+    platform: 'BT',
+    url: null,
+    status: 'downloading',
+    payload: { torrentId: 7 },
+  });
+
+  await btHarvestTick(); // 建归档任务
+  await pipelineTick();
+  await pipelineTick(); // 归档 → 加密 → 发布
+  await btHarvestTick(); // 收尾
+
+  assert.equal(tasksRepo.get(dt.id), null, '归档完成后 BT 下载任务要删掉');
+  assert.ok(mock.state.removed.some((r) => Number(r.ids[0]) === 7), 'transmission 里的种子也要删掉');
+  assert.equal(fs.existsSync(dir), false, '下载文件夹也要删掉');
+});

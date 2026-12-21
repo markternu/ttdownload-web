@@ -132,7 +132,7 @@ tasksRouter.post(
             if (task.status === 'downloading' || task.status === 'parsing' || task.status === 'waiting') {
               await cancelTask(id).catch(() => undefined);
             }
-            deleteTask(id);
+            await deleteTask(id);
             break;
         }
         results.push({ id, ok: true });
@@ -183,7 +183,7 @@ tasksRouter.post(
         retryTask(id);
         break;
       case 'delete':
-        deleteTask(id);
+        await deleteTask(id);
         break;
       default:
         throw badRequest(`未知操作: ${action}`, 'UNKNOWN_ACTION');
