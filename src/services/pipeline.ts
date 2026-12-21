@@ -7,7 +7,7 @@ import { filesRepo, tasksRepo } from '../core/db';
 import { logger, taskLog } from '../core/logger';
 import { archiveTaskFiles, moveWithDedup } from './archive';
 import { normalizeVideosForArchive } from './media';
-import { copyFileAtomic, workDirs } from './usbMount';
+import { copyFileAtomic, usbTargetDirAsync, workDirs } from './usbMount';
 import { encryptFile, stripExtension } from './crypto';
 import { encryptPassword, getSettings } from './settings';
 import { cleanupBtTaskDirs } from './btCleanup';
@@ -70,10 +70,19 @@ export async function backupPlainToDir(files: string[], name: string, dir: strin
   let bytes = 0;
   for (const f of files) {
     try {
-      if (!fs.existsSync(f)) continue;
+      let srcSize = 0;
+      try {
+        srcSize = (await fs.promises.stat(f)).size;
+      } catch {
+        continue;
+      }
       const dst = path.join(dir, path.basename(f));
-      const srcSize = fs.statSync(f).size;
-      if (fs.existsSync(dst) && fs.statSync(dst).size === srcSize) continue; // 已经备份过
+      try {
+        const st = await fs.promises.stat(dst);
+        if (st.isFile() && st.size === srcSize) continue; // 已经备份过
+      } catch {
+        /* 还没备份 */
+      }
       await copyFileAtomic(f, dst);
       copied += 1;
       bytes += srcSize;
@@ -91,9 +100,10 @@ export async function backupPlainToDir(files: string[], name: string, dir: strin
 }
 
 async function backupPlainToUsb(files: string[], name: string): Promise<void> {
-  const wd = workDirs();
-  if (!wd.onUsb) return;
-  await backupPlainToDir(files, name, path.join(path.dirname(wd.consumer), '原始未加密'));
+  // U 盘只做"拷贝目的地"：挂载点必须真的在（否则 /mnt/usb 只是 SD 上的普通目录）
+  const dir = await usbTargetDirAsync('原始未加密');
+  if (!dir) return;
+  await backupPlainToDir(files, name, dir);
 }
 
 async function processArchiving(): Promise<void> {
@@ -224,12 +234,12 @@ async function processEncrypting(): Promise<void> {
       const stripped = stripExtension(encrypted);
       let finalPath = moveWithDedup(stripped, wd.consumer, path.basename(stripped));
       fs.rmSync(archivePath, { force: true });     // 密文落位 consumer 之后才删源
-      // 加密归档完成后再看一眼 U 盘：在的话把**加密好的成品**剪切到 U 盘
-      let onUsb = wd.onUsb;
+      // 加密归档完成后再看一眼 U 盘：在的话把**加密好的成品**剪切到 U 盘（U 盘只是目的地）
+      let onUsb = false;
       try {
-        const wdNow = workDirs();
-        if (wdNow.onUsb && path.resolve(path.dirname(finalPath)) !== path.resolve(wdNow.consumer)) {
-          const dst = path.join(wdNow.consumer, path.basename(finalPath));
+        const usbConsumer = await usbTargetDirAsync('xiaofeizhe_downd');
+        if (usbConsumer && path.resolve(path.dirname(finalPath)) !== path.resolve(usbConsumer)) {
+          const dst = path.join(usbConsumer, path.basename(finalPath));
           await copyFileAtomic(finalPath, dst);
           fs.unlinkSync(finalPath);
           finalPath = dst;

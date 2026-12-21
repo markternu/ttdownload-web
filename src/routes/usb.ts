@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { asyncHandler } from '../utils/http';
-import { autoMount, ejectUsb, getCachedUsbState, getUsbState } from '../services/usbMount';
+import { autoMountAsync, ejectUsbAsync, getCachedUsbState, getUsbStateAsync } from '../services/usbMount';
 
 export const usbRouter = Router();
 
@@ -11,15 +11,15 @@ usbRouter.get('/usb', asyncHandler(async (_req, res) => {
 
 /** 手动触发一次检测 + 自动挂载 */
 usbRouter.post('/usb/mount', asyncHandler(async (_req, res) => {
-  res.json({ usb: autoMount() });
+  res.json({ usb: await autoMountAsync() });
 }));
 
 /** 弹出（sync + umount /mnt/usb） */
 usbRouter.post('/usb/eject', asyncHandler(async (_req, res) => {
-  res.json({ usb: ejectUsb() });
+  res.json({ usb: await ejectUsbAsync() });
 }));
 
 /** 立即扫描一次（挂载状态下把归档成品剪切到外部盘） */
 usbRouter.post('/usb/sync', asyncHandler(async (_req, res) => {
-  res.json({ usb: getUsbState() });
+  res.json({ usb: await getUsbStateAsync() });
 }));

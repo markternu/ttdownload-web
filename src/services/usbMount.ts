@@ -9,7 +9,8 @@
  *
  * 服务以 root 运行（deploy.sh 里 User=root），所以 mount/umount 直接执行，无需 sudo。
  */
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
+import { promisify } from 'node:util';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
 import fs from 'node:fs';
@@ -20,6 +21,7 @@ import { getSettings } from './settings';
 import { filesRepo } from '../core/db';
 
 const MOUNT_DIR = '/mnt/usb';
+const execFileP = promisify(execFile);
 /** 本次进程启动的随机标识：只有同一进程里的失败重试才允许续传 .part（断电重启后不续） */
 export const USB_COPY_BOOT = Math.random().toString(36).slice(2, 10);
 const TARGET_DIR = 'ttdownload';
@@ -33,16 +35,9 @@ export interface WorkDirs {
 }
 
 export function workDirs(): WorkDirs {
-  const s = getCachedUsbState();
-  if (s.mounted && s.mountpoint && fs.existsSync(s.mountpoint)) {
-    const base = path.join(s.mountpoint, TARGET_DIR);
-    return {
-      archiveReady: path.join(base, 'downd_ok_p2'),
-      encryptTmp: path.join(base, 'downd_ok_p2_jiami_tmp'),
-      consumer: path.join(base, 'xiaofeizhe_downd'),
-      onUsb: true,
-    };
-  }
+  // ⚠️ 用户明确要求：**U 盘只用来"下载完拷贝过去"**。
+  //    下载 / 归档 / 加密 / 发布的工作目录永远在 SD 卡上 —— 不再因为插着 U 盘就切过去。
+  //    （血案：U 盘被拔/推不出时，整个流水线直接炸；而且会在 U 盘上做下载存储。）
   return {
     archiveReady: config.dirs.archiveReady,
     encryptTmp: config.dirs.encryptTmp,
@@ -51,10 +46,30 @@ export function workDirs(): WorkDirs {
   };
 }
 
+/** 当前 U 盘的挂载点——必须"已挂载 + 真的是个挂载点"才返回（拔盘后 /mnt/usb 只是 SD 上的空目录） */
+export function usbMountPoint(): string | null {
+  const s = getCachedUsbState();
+  if (!s.mounted || !s.mountpoint) return null;
+  try {
+    if (!fs.statSync(s.mountpoint).isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  // 确认它真的是挂载点，避免把文件写到 root fs 上的 /mnt/usb（SD 卡）里去
+  if (!listMounts().some((m) => m.target === s.mountpoint)) return null;
+  return s.mountpoint;
+}
+
+/** U 盘上的 tt​download/<sub> 目录（没插 U 盘 → null）。只用于"拷贝成品过去"，绝不用于下载/归档。 */
+export function usbTargetDir(sub: string): string | null {
+  const mp = usbMountPoint();
+  return mp ? path.join(mp, TARGET_DIR, sub) : null;
+}
+
 /** 有效预留空间：U 盘挂载时那 10G 红线取消（文件操作周转用 U 盘的空间），否则照旧 10G */
 export function effectiveReserve(): number {
-  const s = getCachedUsbState();
-  return s.mounted ? 0 : getSettings().reserveFreeBytes;
+  // U 盘不再承载下载/归档 → 空间红线按 SD 卡的预留来，不因插着 U 盘就取消
+  return getSettings().reserveFreeBytes;
 }
 
 export interface UsbState {
@@ -144,15 +159,19 @@ function freeOf(mountpoint: string): number {
 }
 
 /** 判断某块磁盘是不是"外部盘"（排除系统盘 mmcblk0 / vda / 以及根盘） */
-function isExternalDisk(b: Block): boolean {
+function isExternalDiskWith(b: Block, root: string): boolean {
   if (b.type !== 'disk') return false;
-  const rootDisk = rootDevice().replace(/[0-9]+$/, ''); // /dev/vda1 -> /dev/vda
+  const rootDisk = root.replace(/[0-9]+$/, ''); // /dev/vda1 -> /dev/vda
   const dev = `/dev/${b.name}`;
   if (dev === rootDisk) return false;
   // 明确标记为 usb 的，或 sd[a-z] 且不是根盘（USB/SATA 移动盘）
   if (b.tran === 'usb') return true;
   if (/^sd[a-z]$/.test(b.name) && b.name !== rootDisk.replace(/^\/dev\//, '')) return true;
   return false;
+}
+
+function isExternalDisk(b: Block): boolean {
+  return isExternalDiskWith(b, rootDevice());
 }
 
 /** 系统里所有挂载点（target / source / fstype） */
@@ -301,7 +320,224 @@ export function resetUsbMount(): UsbState {
   return getUsbState();
 }
 
+/* ------------------------------------------------------------------ */
+/*  异步版读取/挂载（巡检、路由用）：U 盘卡死也不会阻塞 Node 事件循环      */
+/* ------------------------------------------------------------------ */
+
+async function runQuiet(cmd: string, args: string[], timeoutMs: number): Promise<string | null> {
+  try {
+    const { stdout } = await execFileP(cmd, args, { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 });
+    return String(stdout);
+  } catch {
+    return null;
+  }
+}
+
+async function rootDeviceAsync(): Promise<string> {
+  if (_rootDevice === null) {
+    _rootDevice = ((await runQuiet('findmnt', ['-n', '-o', 'SOURCE', '/'], 3000)) ?? '').trim();
+  }
+  return _rootDevice;
+}
+
+async function lsblkAsync(): Promise<Block[]> {
+  const out = await runQuiet('lsblk', ['-J', '-o', 'NAME,TYPE,SIZE,FSTYPE,MOUNTPOINT,MODEL,TRAN'], 5000);
+  if (!out) return [];
+  try {
+    const j = JSON.parse(out) as { blockdevices?: unknown[] };
+    const blocks: Block[] = [];
+    const walk = (nodes: unknown[]) => {
+      for (const n of nodes as Array<Record<string, unknown>>) {
+        blocks.push({
+          name: String(n.name ?? ''),
+          type: String(n.type ?? ''),
+          size: String(n.size ?? ''),
+          fstype: n.fstype ? String(n.fstype) : null,
+          mountpoint: n.mountpoint ? String(n.mountpoint) : null,
+          model: n.model ? String(n.model) : null,
+          tran: n.tran ? String(n.tran) : null,
+        });
+        if (Array.isArray(n.children)) walk(n.children);
+      }
+    };
+    walk(j.blockdevices ?? []);
+    return blocks;
+  } catch {
+    return [];
+  }
+}
+
+async function freeOfAsync(mountpoint: string): Promise<number> {
+  const out = await runQuiet('df', ['-B1', '--output=avail', mountpoint], 5000);
+  if (!out) return 0;
+  const lines = out.trim().split('\n');
+  return Number.parseInt(lines[lines.length - 1]?.trim() ?? '0', 10) || 0;
+}
+
+async function listMountsAsync(): Promise<{ target: string; source: string; fstype: string | null }[]> {
+  const out = await runQuiet('findmnt', ['-rn', '-o', 'TARGET,SOURCE,FSTYPE'], 5000);
+  if (!out) return [];
+  const rows: { target: string; source: string; fstype: string | null }[] = [];
+  for (const line of out.trim().split('\n')) {
+    if (!line.trim()) continue;
+    const [target, source, fstype] = line.split(/\s+/);
+    if (target && source) rows.push({ target, source, fstype: fstype || null });
+  }
+  return rows;
+}
+
+async function isLiveMountAsync(target: string): Promise<boolean> {
+  try {
+    await fs.promises.stat(target);
+    await fs.promises.access(target, fs.constants.W_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function pickMountTargetAsync(mounts: { target: string; source: string }[], prefer = MOUNT_DIR) {
+  if (!mounts.length) return { target: null as string | null, duplicates: false, stale: false };
+  const flags = await Promise.all(mounts.map((m) => isLiveMountAsync(m.target)));
+  const live = mounts.filter((_, i) => flags[i]);
+  const stale = mounts.length - live.length;
+  if (!live.length) return { target: null as string | null, duplicates: false, stale: stale > 0 };
+  const preferred = live.find((m) => m.target === prefer) ?? live[0];
+  return { target: preferred.target as string | null, duplicates: live.length > 1, stale: stale > 0 };
+}
+
+export async function getUsbStateAsync(): Promise<UsbState> {
+  const blocks = await lsblkAsync();
+  const root = await rootDeviceAsync();
+  const disks = blocks.filter((d) => isExternalDiskWith(d, root));
+  const diskNames = new Set(disks.map((d) => d.name));
+  const parts = blocks.filter((b) => b.type === 'part' && [...diskNames].some((d) => b.name.startsWith(d)));
+  const present = disks.length > 0;
+  const mounts = await listMountsAsync();
+  for (const p of parts) {
+    const src = `/dev/${p.name}`;
+    const mine = mounts.filter((m) => m.source === src || m.source.endsWith(`/${p.name}`));
+    if (!mine.length) continue;
+    const all = mine.map((m) => m.target);
+    const pick = await pickMountTargetAsync(mine);
+    if (!pick.target) {
+      return {
+        present: true,
+        mounted: false,
+        device: src,
+        fstype: p.fstype ?? undefined,
+        label: p.model ?? undefined,
+        sizeBytes: parseSize(p.size),
+        needsReset: true,
+        mounts: all,
+        lastError: 'U 盘挂载点已失效（可能拔松了），正在全部卸载后重新挂载…',
+      };
+    }
+    return {
+      present: true,
+      mounted: true,
+      device: src,
+      mountpoint: pick.target,
+      fstype: p.fstype ?? undefined,
+      label: p.model ?? p.fstype ?? undefined,
+      sizeBytes: parseSize(p.size),
+      freeBytes: await freeOfAsync(pick.target),
+      needsReset: pick.duplicates || pick.stale || pick.target !== MOUNT_DIR,
+      mounts: all,
+    };
+  }
+  const mountable = parts.find((p) => p.fstype && !p.mountpoint);
+  return {
+    present,
+    mounted: false,
+    device: mountable ? `/dev/${mountable.name}` : undefined,
+    fstype: mountable?.fstype ?? undefined,
+    label: mountable?.model ?? undefined,
+    sizeBytes: mountable ? parseSize(mountable.size) : undefined,
+    lastError: present && !mountable ? '检测到外部盘，但没找到带文件系统的分区（可能是未分区/未格式化的盘）' : undefined,
+  };
+}
+
+export async function autoMountAsync(): Promise<UsbState> {
+  const s = await getUsbStateAsync();
+  if (s.mounted) return s;
+  if (!s.device || !s.fstype) return s;
+  try {
+    await fs.promises.mkdir(MOUNT_DIR, { recursive: true });
+    await execFileP('mount', [s.device, MOUNT_DIR], { timeout: 20000 });
+    logger.child('usb').mark('USB', `已自动挂载外部盘 ${s.device} → ${MOUNT_DIR}`);
+    return getUsbStateAsync();
+  } catch (e) {
+    return { ...s, lastError: `自动挂载失败：${(e as Error).message}` };
+  }
+}
+
+export async function resetUsbMountAsync(): Promise<UsbState> {
+  const blocks = await lsblkAsync();
+  const root = await rootDeviceAsync();
+  const disks = blocks.filter((d) => isExternalDiskWith(d, root));
+  const names = new Set(disks.map((d) => d.name));
+  const parts = blocks.filter((b) => b.type === 'part' && [...names].some((n) => b.name.startsWith(n)));
+  const mounts = await listMountsAsync();
+  const targets = new Set<string>();
+  for (const p of parts) {
+    const src = `/dev/${p.name}`;
+    for (const m of mounts) if (m.source === src || m.source.endsWith(`/${p.name}`)) targets.add(m.target);
+  }
+  if (targets.size > 0) {
+    for (const t of targets) {
+      await runQuiet('umount', ['-l', t], 10000);
+    }
+    logger.child('usb').mark('USB', `已把 U 盘的全部挂载点推出：${[...targets].join('、')}（准备重新挂载）`);
+  }
+  const part = parts.find((p) => p.fstype);
+  if (!part) return getUsbStateAsync();
+  try {
+    await fs.promises.mkdir(MOUNT_DIR, { recursive: true });
+    await execFileP('mount', [`/dev/${part.name}`, MOUNT_DIR], { timeout: 25000 });
+    logger.child('usb').mark('USB', `已重新挂载 /dev/${part.name} → ${MOUNT_DIR}`);
+  } catch (e) {
+    logger.child('usb').warn(`重新挂载失败：${(e as Error).message}`);
+  }
+  return getUsbStateAsync();
+}
+
+/** 异步版：确认 U 盘挂载点是真的挂载点（不是 SD 上的 /mnt/usb 空目录） */
+export async function usbMountPointAsync(): Promise<string | null> {
+  const s = getCachedUsbState();
+  if (!s.mounted || !s.mountpoint) return null;
+  try {
+    const st = await fs.promises.stat(s.mountpoint);
+    if (!st.isDirectory()) return null;
+  } catch {
+    return null;
+  }
+  if (!(await listMountsAsync()).some((m) => m.target === s.mountpoint)) return null;
+  return s.mountpoint;
+}
+
+export async function usbTargetDirAsync(sub: string): Promise<string | null> {
+  const mp = await usbMountPointAsync();
+  return mp ? path.join(mp, TARGET_DIR, sub) : null;
+}
+
 let lastEjectedDevice: string | null = null;
+
+/** 异步弹出（sync + umount 用异步子进程，避免把 Node 事件循环卡住） */
+export async function ejectUsbAsync(): Promise<UsbState> {
+  const s = await getUsbStateAsync();
+  if (!s.mounted) return s;
+  const mp = s.mountpoint ?? MOUNT_DIR;
+  try {
+    await execFileP('sync', [], { timeout: 60000 });
+    await execFileP('umount', [mp], { timeout: 60000 });
+    lastEjectedDevice = s.device ?? null;
+    logger.child('usb').mark('USB', `已弹出外部盘 ${s.device}（${mp}）`);
+  } catch (e) {
+    return { ...s, lastError: `弹出失败（可能有进程还在占用，比如还在拷贝文件）：${(e as Error).message}` };
+  }
+  return getUsbStateAsync();
+}
 
 export function ejectUsb(): UsbState {
   const s = getUsbState();
@@ -346,8 +582,10 @@ const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms
 
 
 /** 续传前校验：.part 末尾 64KB 必须和源文件同偏移内容一致，否则丢弃重拷（防半截脏数据） */
-function partTailMatches(from: string, tmp: string, start: number): boolean {
+async function partTailMatches(from: string, tmp: string, start: number): Promise<boolean> {
   if (start <= 0) return true;
+  let fa: fs.promises.FileHandle | null = null;
+  let fb: fs.promises.FileHandle | null = null;
   try {
     const CHUNK = 64 * 1024;
     const offset = Math.max(0, start - CHUNK);
@@ -355,18 +593,16 @@ function partTailMatches(from: string, tmp: string, start: number): boolean {
     if (len <= 0) return true;
     const a = Buffer.alloc(len);
     const b = Buffer.alloc(len);
-    const fa = fs.openSync(from, 'r');
-    const fb = fs.openSync(tmp, 'r');
-    try {
-      fs.readSync(fa, a, 0, len, offset);
-      fs.readSync(fb, b, 0, len, offset);
-    } finally {
-      fs.closeSync(fa);
-      fs.closeSync(fb);
-    }
+    fa = await fs.promises.open(from, 'r');
+    fb = await fs.promises.open(tmp, 'r');
+    await fa.read(a, 0, len, offset);
+    await fb.read(b, 0, len, offset);
     return a.equals(b);
   } catch {
     return false;
+  } finally {
+    if (fa) await fa.close().catch(() => undefined);
+    if (fb) await fb.close().catch(() => undefined);
   }
 }
 
@@ -384,38 +620,34 @@ export async function copyFileAtomic(
   onProgress?: (copiedTotal: number) => void,
   totalBytes = 0,
 ): Promise<void> {
-  fs.mkdirSync(path.dirname(to), { recursive: true });
+  await fs.promises.mkdir(path.dirname(to), { recursive: true });
   const tmp = `${to}.part`;
   const metaFile = `${tmp}.meta`;
-  const srcStat = fs.statSync(from);
+  const srcStat = await fs.promises.stat(from);
   const total = totalBytes || srcStat.size;
 
   // 断点续传：只有"同一个源文件（size + mtime 一致）+ .part 还在"才续
   let start = 0;
   try {
-    const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8')) as { src?: string; size?: number; mtimeMs?: number; boot?: string };
+    const meta = JSON.parse(await fs.promises.readFile(metaFile, 'utf8')) as { src?: string; size?: number; mtimeMs?: number; boot?: string };
     if (
       meta.boot === USB_COPY_BOOT &&
       meta.src === from &&
       meta.size === srcStat.size &&
-      meta.mtimeMs === srcStat.mtimeMs &&
-      fs.existsSync(tmp)
+      meta.mtimeMs === srcStat.mtimeMs
     ) {
-      const partSize = Math.min(fs.statSync(tmp).size, total);
-      if (partTailMatches(from, tmp, partSize)) start = partSize;
+      const partStat = await fs.promises.stat(tmp);
+      const partSize = Math.min(partStat.size, total);
+      if (await partTailMatches(from, tmp, partSize)) start = partSize;
     }
   } catch {
     start = 0;
   }
   if (start <= 0) {
     start = 0;
-    try {
-      fs.rmSync(tmp, { force: true });
-    } catch {
-      /* ignore */
-    }
+    await fs.promises.rm(tmp, { force: true }).catch(() => undefined);
   }
-  fs.writeFileSync(metaFile, JSON.stringify({ src: from, size: srcStat.size, mtimeMs: srcStat.mtimeMs, total, boot: USB_COPY_BOOT }));
+  await fs.promises.writeFile(metaFile, JSON.stringify({ src: from, size: srcStat.size, mtimeMs: srcStat.mtimeMs, total, boot: USB_COPY_BOOT }));
 
   const rate = Math.max(0, Number(config.usbCopyRateMbps) || 0) * 1024 * 1024;
   const stallMs = Math.max(30_000, Number(process.env.USB_COPY_STALL_SEC ?? 300) * 1000);
@@ -447,16 +679,13 @@ export async function copyFileAtomic(
     } finally {
       await fh.close();
     }
-    fs.renameSync(tmp, to); // 原子改名：要么没有，要么完整
-    try {
-      fs.rmSync(metaFile, { force: true });
-    } catch {
-      /* ignore */
-    }
+    await fs.promises.rename(tmp, to); // 原子改名：要么没有，要么完整
+    await fs.promises.rm(metaFile, { force: true }).catch(() => undefined);
   } catch (e) {
     // ⚠️ 失败时**保留** .part（下次续传），只清掉 0 字节的残渣
     try {
-      if (fs.existsSync(tmp) && fs.statSync(tmp).size === 0) fs.rmSync(tmp, { force: true });
+      const st = await fs.promises.stat(tmp);
+      if (st.size === 0) await fs.promises.rm(tmp, { force: true });
     } catch {
       /* 设备可能已拔 */
     }
@@ -471,7 +700,7 @@ async function probeWritable(dir: string, timeoutMs = 8000): Promise<boolean> {
   // 生产路径（/mnt/usb/...）必须先确认 /mnt/usb 真的是个挂载点，
   // 否则 mkdir/write 会在 SD 卡上重建目录、把成品悄悄写到 SD 里去。
   if (path.resolve(dir).startsWith(`${path.resolve(MOUNT_DIR)}${path.sep}`)) {
-    const mounted = listMounts().some((m) => m.target === MOUNT_DIR);
+    const mounted = (await listMountsAsync()).some((m) => m.target === MOUNT_DIR);
     if (!mounted) return false;
   }
   const probe = path.join(dir, '.ttdl-probe');
@@ -569,34 +798,32 @@ async function offloadLoop(destDir: string): Promise<{ moved: number; bytes: num
   }
   for (const row of rows) {
     if (row.on_usb) continue;
-    if (!fs.existsSync(row.path)) continue; // 源不在 → 可能已搬到 U 盘，交给 reconcile 认领
-    const to = path.join(destDir, path.basename(row.path));
     let totalBytes = 0;
     try {
-      totalBytes = fs.statSync(row.path).size;
+      totalBytes = (await fs.promises.stat(row.path)).size;
     } catch {
-      totalBytes = 0;
+      continue; // 源不在 → 可能已搬到 U 盘，交给 reconcile 认领
     }
+    const to = path.join(destDir, path.basename(row.path));
     // U 盘上已经有同名且大小一致的完整文件 → 不重复拷，直接改记录、删 SD 上的源
     try {
-      if (totalBytes > 0 && fs.existsSync(to) && fs.statSync(to).isFile() && fs.statSync(to).size === totalBytes) {
-        filesRepo.markOnUsb(row.id, to);
-        copyJobs.delete(row.id);
-        try {
-          fs.unlinkSync(row.path);
-        } catch {
-          /* ignore */
+      if (totalBytes > 0) {
+        const st = await fs.promises.stat(to);
+        if (st.isFile() && st.size === totalBytes) {
+          filesRepo.markOnUsb(row.id, to);
+          copyJobs.delete(row.id);
+          await fs.promises.unlink(row.path).catch(() => undefined);
+          moved += 1;
+          bytes += totalBytes;
+          continue;
         }
-        moved += 1;
-        bytes += totalBytes;
-        continue;
       }
     } catch {
       /* 继续正常拷贝 */
     }
     // 空间不够就别硬拷（会写坏 .part 或失败重试）
     try {
-      const free = freeOf(destDir);
+      const free = await freeOfAsync(destDir);
       if (totalBytes > 0 && free > 0 && free < totalBytes + 64 * 1024 * 1024) {
         copyJobs.set(row.id, {
           state: 'failed',
@@ -622,14 +849,10 @@ async function offloadLoop(destDir: string): Promise<{ moved: number; bytes: num
         },
         totalBytes,
       );
-      const st = fs.statSync(row.path);
+      const st = await fs.promises.stat(row.path);
       filesRepo.markOnUsb(row.id, to);       // ⚠️ 先写库（指向 U 盘），再删源
       copyJobs.delete(row.id);
-      try {
-        fs.unlinkSync(row.path);
-      } catch {
-        /* 源删不掉不影响：记录已在 U 盘，下次不会重复搬 */
-      }
+      await fs.promises.unlink(row.path).catch(() => undefined);
       moved += 1;
       bytes += st.size;
       await sleep(Math.max(0, Number(config.usbCopyPauseMs) || 0));
@@ -709,6 +932,89 @@ export function reconcileUsbCopies(destDir: string, sdConsumerDir = config.dirs.
   return fixed;
 }
 
+/**
+ * 异步版：清掉 U 盘上没写完的 `.part`（有 .part 说明那次拷贝没完成，源文件一定还在）。
+ * 巡检用 —— 异步 I/O，U 盘卡死也不会阻塞事件循环。
+ */
+export async function cleanupPartialsAsync(destDir: string): Promise<number> {
+  let removed = 0;
+  try {
+    const names = await fs.promises.readdir(destDir);
+    for (const name of names) {
+      if (!name.endsWith('.part')) continue;
+      const partPath = path.join(destDir, name);
+      const metaFile = `${partPath}.meta`;
+      try {
+        const meta = JSON.parse(await fs.promises.readFile(metaFile, 'utf8')) as { src?: string; boot?: string };
+        if (meta.boot === USB_COPY_BOOT && meta.src && fs.existsSync(meta.src)) continue;
+      } catch {
+        /* 没 meta：按垃圾清掉 */
+      }
+      try {
+        await fs.promises.unlink(partPath);
+        await fs.promises.rm(metaFile, { force: true }).catch(() => undefined);
+        removed += 1;
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  if (removed > 0) logger.child('usb').mark('USB', `清理 U 盘上未完成的临时文件 ${removed} 个`);
+  return removed;
+}
+
+/** 异步版：U 盘记录自愈（逻辑同 reconcileUsbCopies，全部用异步 fs） */
+export async function reconcileUsbCopiesAsync(destDir: string, sdConsumerDir = config.dirs.consumer): Promise<number> {
+  let fixed = 0;
+  let rows: ReturnType<typeof filesRepo.list>['rows'];
+  try {
+    rows = filesRepo.list({ pageSize: 1000 }).rows;
+  } catch {
+    return 0;
+  }
+  const destPrefix = `${path.resolve(destDir)}${path.sep}`;
+  const exists = async (p: string): Promise<boolean> => {
+    try {
+      await fs.promises.stat(p);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  for (const row of rows) {
+    const base = path.basename(row.path);
+    const onUsb = path.join(destDir, base);
+    const onSd = path.join(sdConsumerDir, base);
+    if (row.on_usb && !path.resolve(row.path).startsWith(destPrefix) && (await exists(row.path))) {
+      filesRepo.resetUsb(row.id, row.path);
+      fixed += 1;
+      continue;
+    }
+    if (await exists(onUsb)) {
+      try {
+        const stat = await fs.promises.stat(onUsb);
+        if (stat.isFile() && stat.size > 0) {
+          if (!(await exists(row.path)) || path.resolve(row.path) !== path.resolve(onUsb)) {
+            filesRepo.markOnUsb(row.id, onUsb);
+            fixed += 1;
+          }
+          continue;
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    if (row.on_usb && !(await exists(row.path)) && (await exists(onSd))) {
+      filesRepo.resetUsb(row.id, onSd);
+      fixed += 1;
+    }
+  }
+  if (fixed > 0) logger.child('usb').mark('USB', `U 盘记录自愈：修正/重置 ${fixed} 条（旧挂载点或路径失效）`);
+  return fixed;
+}
+
 /** 断电恢复：清掉 U 盘上没写完的 `.part`（有 .part 说明那次拷贝没完成，源文件一定还在） */
 export function cleanupPartials(destDir: string): number {
   let removed = 0;
@@ -747,14 +1053,14 @@ export function cleanupPartials(destDir: string): number {
 
 /** U 盘挂载时：把 SD 上的旧成品补搬到 U 盘 */
 export async function offloadArchivedToUsb(): Promise<{ moved: number; bytes: number }> {
-  const wd = workDirs();
-  if (!wd.onUsb) return { moved: 0, bytes: 0 };
-  if (path.resolve(wd.consumer) === path.resolve(config.dirs.consumer)) return { moved: 0, bytes: 0 };
-  return offloadToDir(wd.consumer);
+  const dest = await usbTargetDirAsync('xiaofeizhe_downd');
+  if (!dest) return { moved: 0, bytes: 0 };
+  if (path.resolve(dest) === path.resolve(config.dirs.consumer)) return { moved: 0, bytes: 0 };
+  return offloadToDir(dest);
 }
 
 let lastResetAt = 0;
-let cached: UsbState = getUsbState();
+let cached: UsbState = { present: false, mounted: false };
 let timer: NodeJS.Timeout | null = null;
 
 export function getCachedUsbState(): UsbState {
@@ -764,20 +1070,22 @@ export function getCachedUsbState(): UsbState {
 /** 每 10 秒巡检：自动挂载 + 剪切归档资源 + 刷新状态（供前端轮询显示） */
 export function startUsbWorker(): void {
   if (timer) return;
-  const tick = () => {
+  // ⚠️ 全部改成**异步**巡检：U 盘拔松/卡住时，lsblk/findmnt/df/umount 这些子进程
+  //    如果同步执行会把 Node 事件循环卡死（网页直接打不开）。异步版即使子进程挂住，
+  //    事件循环也照常跑（下一轮巡检发现上一次没跑完就跳过）。
+  let busy = false;
+  const tick = async (): Promise<void> => {
+    if (busy) return;
+    busy = true;
     try {
-      const s = getUsbState();
+      const s = await getUsbStateAsync();
       // 盘被拔掉 → 清除"刚弹出"的记忆，并把 /mnt/usb 上的失效挂载清掉（否则下次插会变 upo1）
       if (!s.present) {
         lastEjectedDevice = null;
-        try {
-          const stillMounted = listMounts().some((m) => m.target === MOUNT_DIR);
-          if (stillMounted) {
-            execFileSync('umount', ['-l', MOUNT_DIR], { timeout: 5000 });
-            logger.child('usb').mark('USB', `U 盘已拔出，清理失效挂载点 ${MOUNT_DIR}`);
-          }
-        } catch {
-          /* ignore */
+        const stillMounted = (await listMountsAsync()).some((m) => m.target === MOUNT_DIR);
+        if (stillMounted) {
+          await runQuiet('umount', ['-l', MOUNT_DIR], 5000);
+          logger.child('usb').mark('USB', `U 盘已拔出，清理失效挂载点 ${MOUNT_DIR}`);
         }
       }
       const prevMounted = cached.mounted;
@@ -785,30 +1093,34 @@ export function startUsbWorker(): void {
         // 用户刚手动弹出的盘：巡检**不要**又自动挂回去
         cached = s;
       } else {
-        cached = autoMount();
+        cached = await autoMountAsync();
       }
       // 重复挂载 / 失效挂载 / 挂在 /media 下（权限不可控）→ 全部推出后重新挂到 /mnt/usb
       if (cached.needsReset && !copyRunning && Date.now() - lastResetAt > 30_000) {
         lastResetAt = Date.now();
         logger.child('usb').mark('USB', `检测到 U 盘挂载异常（挂载点：${(cached.mounts ?? []).join('、') || '?'}），全部推出后重新挂载`);
-        cached = resetUsbMount();
+        cached = await resetUsbMountAsync();
       }
       if (cached.mounted) {
         if (!prevMounted) logger.child('usb').mark('USB', `检测到外部盘并挂载：${cached.device}（${cached.label ?? ''}）`);
-        const wd = workDirs();
-        if (wd.onUsb) {
+        const dest = await usbTargetDirAsync('xiaofeizhe_downd');
+        if (dest) {
           // 断电恢复顺序：先清没写完的 .part → 认领"已完整但没写库"的 → 再补搬剩下的
-          cleanupPartials(wd.consumer);
-          reconcileUsbCopies(wd.consumer, config.dirs.consumer);
+          await cleanupPartialsAsync(dest);
+          await reconcileUsbCopiesAsync(dest, config.dirs.consumer);
         }
         void offloadArchivedToUsb().catch((e) => logger.child('usb').warn(`补搬成品到 U 盘失败：${(e as Error).message}`));
       }
     } catch (e) {
       logger.child('usb').warn(`USB 巡检异常：${(e as Error).message}`);
+    } finally {
+      busy = false;
     }
   };
-  tick();
-  timer = setInterval(tick, 10_000);
+  void tick();
+  timer = setInterval(() => {
+    void tick();
+  }, 10_000);
 }
 
 export function stopUsbWorker(): void {
