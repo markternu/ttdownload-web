@@ -231,9 +231,22 @@ build_all() {
 # ---------------------------------------------------------------- 1. 拉取
 say "git fetch --prune ${REF:+（目标 ${REF}）} ..."
 if ! as_owner $GIT fetch --prune --tags; then
-  say "git fetch 失败：网络/凭据问题？本次不升级，保持旧代码运行"
-  write_result false "$OLD_VERSION" "$OLD_VERSION" "$OLD_SHA" "$OLD_SHA" "git fetch 失败（网络或凭据问题），未做任何改动" false
-  exit 1
+  # 直连失败（常见：GnuTLS handshake failed）→ 走镜像重试，和 deploy.sh --update 同一套兜底
+  ORIGIN_URL="$(as_owner $GIT remote get-url origin 2>/dev/null || true)"
+  REPO_PATH="$(printf '%s' "$ORIGIN_URL" | sed -E 's#^.*github\.com[/:]##')"
+  REPO_PATH="${REPO_PATH:-markternu/ttdownload-web.git}"; REPO_PATH="${REPO_PATH%.git}"
+  FETCHED=0
+  for base in ${UPDATE_MIRRORS:-https://ghproxy.net/https://github.com https://gh-proxy.com/https://github.com https://hub.gitmirror.com/https://github.com}; do
+    say "git fetch 直连失败，尝试镜像：${base}"
+    if as_owner $GIT fetch --prune --tags "${base}/${REPO_PATH}.git" '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'; then
+      FETCHED=1; break
+    fi
+  done
+  if [[ $FETCHED -ne 1 ]]; then
+    say "git fetch 失败：直连和镜像都不通，本次不升级，保持旧代码运行"
+    write_result false "$OLD_VERSION" "$OLD_VERSION" "$OLD_SHA" "$OLD_SHA" "git fetch 失败（直连/镜像都不通），未做任何改动" false
+    exit 1
+  fi
 fi
 
 TARGET="${REF:-origin/main}"

@@ -780,6 +780,78 @@ ensure_node() {
 }
 
 # ---------------------------------------------------------------- 已部署后的管理动作
+# ---------------------------------------------------------------- 更新代码（防 GitHub TLS 抖动）
+# 用户反复遇到：fatal: unable to access ... GnuTLS, handshake failed: TLS connection was
+# non-properly terminated.（树莓派到 GitHub 的链路被掐）
+# 顺序：直连重试 3 次 → 走镜像 git → 最后下载源码包覆盖（tarball，保留 .env/state/.git）。
+# 可用 UPDATE_MIRRORS="https://ghproxy.net/https://github.com ..." 覆盖镜像列表。
+UPDATE_MIRRORS="${UPDATE_MIRRORS:-https://ghproxy.net/https://github.com https://gh-proxy.com/https://github.com https://hub.gitmirror.com/https://github.com}"
+
+update_code() {
+  local dir="$PROJECT_DIR"
+  local origin_url path_in_repo repo_slug base url turl tmp tgz src
+  origin_url="$(as_owner git -C "$dir" -c safe.directory='*' remote get-url origin 2>/dev/null || true)"
+  path_in_repo="$(printf '%s' "$origin_url" | sed -E 's#^.*github\.com[/:]##')"
+  [[ -n "$path_in_repo" ]] || path_in_repo="markternu/ttdownload-web.git"
+  repo_slug="${path_in_repo%.git}"
+
+  # 0) 上次如果走过 tarball 兜底（多了本地提交），先对齐回远端
+  local last_msg
+  last_msg="$(as_owner git -C "$dir" -c safe.directory='*' log -1 --pretty=%s 2>/dev/null || true)"
+  if [[ "$last_msg" == "chore: sync via tarball"* ]]; then
+    if as_owner git -C "$dir" -c safe.directory='*' fetch origin && as_owner git -C "$dir" -c safe.directory='*' reset --hard origin/main; then
+      log "已把源码包兜底的本地提交对齐回远端 main"
+      return 0
+    fi
+  fi
+
+  # 1) 直连重试 3 次（TLS 握手失败多为瞬时）
+  local attempt
+  for attempt in 1 2 3; do
+    if as_owner git -C "$dir" -c safe.directory='*' pull --ff-only; then return 0; fi
+    warn "git pull 失败（第 ${attempt}/3 次），3 秒后重试 ..."
+    sleep 3
+  done
+
+  # 2) 走镜像 git（拉完恢复 origin）
+  for base in $UPDATE_MIRRORS; do
+    url="${base}/${repo_slug}.git"
+    log "直连失败，尝试镜像拉取：${base}"
+    if as_owner git -C "$dir" -c safe.directory='*' remote set-url origin "$url" \
+      && as_owner git -C "$dir" -c safe.directory='*' pull --ff-only; then
+      as_owner git -C "$dir" -c safe.directory='*' remote set-url origin "$origin_url" 2>/dev/null || true
+      log "已通过镜像更新成功（origin 已恢复）"
+      return 0
+    fi
+    as_owner git -C "$dir" -c safe.directory='*' remote set-url origin "$origin_url" 2>/dev/null || true
+  done
+
+  # 3) 兜底：下载源码包直接覆盖（不走 git；保留 .env / state / node_modules / .git）
+  tmp="$(mktemp -d)"; tgz="${tmp}/src.tar.gz"
+  local ok=0
+  for base in $UPDATE_MIRRORS; do
+    turl="${base}/${repo_slug}/archive/refs/heads/main.tar.gz"
+    log "尝试下载源码包：${base}"
+    if curl -fsSL --retry 2 --max-time 300 "$turl" -o "$tgz" && tar -tzf "$tgz" >/dev/null 2>&1; then ok=1; break; fi
+  done
+  if [[ $ok -ne 1 ]]; then
+    warn "镜像源码包失败，尝试直连 GitHub 源码包 ..."
+    if curl -fsSL --retry 3 --max-time 300 "https://github.com/${repo_slug}/archive/refs/heads/main.tar.gz" -o "$tgz" && tar -tzf "$tgz" >/dev/null 2>&1; then ok=1; fi
+  fi
+  [[ $ok -eq 1 ]] || { rm -rf "$tmp"; return 1; }
+  tar -xzf "$tgz" -C "$tmp"
+  src="$(find "$tmp" -maxdepth 1 -mindepth 1 -type d | head -1)"
+  [[ -n "$src" ]] || { rm -rf "$tmp"; return 1; }
+  tar -C "$src" -c --exclude=node_modules --exclude=.env --exclude=state --exclude=.git . | tar -C "$dir" -x
+  chown -R "${REPO_OWNER}:${REPO_OWNER}" "$dir" 2>/dev/null || true
+  rm -rf "$tmp"
+  as_owner git -C "$dir" -c safe.directory='*' add -A >/dev/null 2>&1 || true
+  as_owner git -C "$dir" -c safe.directory='*' -c user.name=ttdownload -c user.email=ttdownload@local \
+    commit -m "chore: sync via tarball $(date +%F-%H%M)" >/dev/null 2>&1 || true
+  warn "已用源码包完成更新（GitHub 网络不通时的兜底）；下次能连上 GitHub 会自动对齐历史"
+  return 0
+}
+
 case "$ACTION" in
   check-deps)
     print_dep_status
@@ -934,22 +1006,22 @@ PYEOF
     log "更新代码并重新部署 ..."
     cd "$PROJECT_DIR"
     if [[ -d .git ]]; then
-      log "git pull（属主 ${REPO_OWNER}；当前版本：$(git -c safe.directory='*' log --oneline -1 2>/dev/null || echo 未知)）"
+      log "更新代码（属主 ${REPO_OWNER}；当前版本：$(git -c safe.directory='*' log --oneline -1 2>/dev/null || echo 未知)）"
       git_pull_ok=0
-      if as_owner git -c safe.directory='*' pull --ff-only; then
+      if update_code; then
         git_pull_ok=1
       else
         # 常见原因一：项目里混入了 root 所有的文件（历史上用 sudo 跑过 git/npm）→ 自动归位后重试
         OWNER_MISMATCH="$(find "$PROJECT_DIR" -not -user "$REPO_OWNER" 2>/dev/null | head -1)"
         if [[ -n "$OWNER_MISMATCH" && "$REPO_OWNER" != "root" ]]; then
-          warn "检测到不属于 ${REPO_OWNER} 的文件（例如 ${OWNER_MISMATCH}），正在自动归位属主后重试 git pull ..."
+          warn "检测到不属于 ${REPO_OWNER} 的文件（例如 ${OWNER_MISMATCH}），正在自动归位属主后重试 ..."
           chown -R "${REPO_OWNER}:${REPO_OWNER}" "$PROJECT_DIR" && log "属主已归位"
-          as_owner git -c safe.directory='*' pull --ff-only && git_pull_ok=1
+          update_code && git_pull_ok=1
         fi
       fi
       if [[ $git_pull_ok -ne 1 ]]; then
         warn "若提示 'insufficient permission for adding an object'：执行 sudo bash deploy/scripts/fix-ownership.sh 后重试；"
-        die "git pull 失败：请检查网络/凭据，或手动处理冲突后再执行"
+        die "更新代码失败：直连/镜像/源码包都拿不到新代码，请检查网络后再执行"
       fi
       log "已更新到：$(git -c safe.directory='*' log --oneline -1)"
     else
