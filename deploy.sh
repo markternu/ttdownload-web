@@ -795,7 +795,16 @@ update_code() {
   [[ -n "$path_in_repo" ]] || path_in_repo="markternu/ttdownload-web.git"
   repo_slug="${path_in_repo%.git}"
 
-  # 0) 上次如果走过 tarball 兜底（多了本地提交），先对齐回远端
+  # 0) 工作区有未提交修改（例如手动用源码包覆盖过）→ 先自动 stash，
+  #    否则 git pull 会报 "Your local changes ... would be overwritten" 卡住更新。
+  local dirty
+  dirty="$(as_owner git -C "$dir" -c safe.directory='*' status --porcelain --untracked-files=no 2>/dev/null || true)"
+  if [[ -n "$dirty" ]]; then
+    warn "检测到未提交的本地修改（$(printf '%s' "$dirty" | wc -l) 个文件），先自动暂存到 git stash（可用 git stash list 找回）"
+    as_owner git -C "$dir" -c safe.directory='*' stash push -m "deploy auto-stash $(date +%F-%H%M)" >/dev/null 2>&1 || true
+  fi
+
+  # 0b) 上次如果走过 tarball 兜底（多了本地提交），先对齐回远端
   local last_msg
   last_msg="$(as_owner git -C "$dir" -c safe.directory='*' log -1 --pretty=%s 2>/dev/null || true)"
   if [[ "$last_msg" == "chore: sync via tarball"* ]]; then
