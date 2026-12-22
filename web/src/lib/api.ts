@@ -380,6 +380,17 @@ export const api = {
   btSeedSetFiles: (id: number, wanted: number[]) =>
     request<{ ok: boolean; detail: import('../types').BtTorrentDetail | null }>(`/api/bt/seeds/${id}/files`, jsonBody({ wanted })),
 
+  /** 任务页的 BT 详情（任务 id；对齐 transmission web 的「点进去看」） */
+  taskBtDetail: (id: number) => request<import('../types').BtSeedDetail>(`/api/tasks/${id}/bt`),
+
+  /** 任务页里勾选 BT 要下载的文件 */
+  taskBtSetFiles: (id: number, wanted: number[]) =>
+    request<{ ok: boolean; detail: import('../types').BtTorrentDetail | null }>(`/api/tasks/${id}/bt/files`, jsonBody({ wanted })),
+
+  /** 任务页里开始 / 暂停 BT 任务 */
+  taskBtAction: (id: number, action: 'start' | 'stop') =>
+    request<{ ok: boolean; torrent: import('../types').BtTorrentDetail | null }>(`/api/tasks/${id}/bt/action`, jsonBody({ action })),
+
   /** 开始 / 暂停这个种子的下载（相当于 9091 上的 Start / Pause） */
   btSeedAction: (id: number, action: 'start' | 'stop') =>
     request<{ ok: boolean; torrent: import('../types').BtTorrentDetail | null }>(`/api/bt/seeds/${id}/action`, jsonBody({ action })),

@@ -1,10 +1,12 @@
 import { Router } from 'express';
-import { tasksRepo } from '../core/db';
+import { tasksRepo, seedsRepo } from '../core/db';
 import { cancelTask, deleteTask, pauseTask, resumeTask, retryTask, kickScheduler } from '../core/scheduler';
+import { setTorrentFilesWanted, torrentDetail, torrentStartStop } from '../modules/transmission';
 import { asyncHandler, badRequest, notFound } from '../utils/http';
 import { logger } from '../core/logger';
 import type { ModuleId, TaskStatus } from '../types';
-import { maskFields, maskOne } from '../services/mask';
+import { maskFields, maskName, maskOne, showFileNames } from '../services/mask';
+import type { TaskWithPayload } from '../modules/types';
 
 export const tasksRouter = Router();
 
@@ -153,6 +155,88 @@ tasksRouter.post(
       });
     kickScheduler();
     res.json({ ok: failed === 0, action, total: ids.length, succeeded, failed, results });
+  }),
+);
+
+/** 这个任务对应的 transmission 种子 id（下载任务的 payload.torrentId；归档任务的 payload.harvest.torrentId） */
+function torrentIdOfTask(task: TaskWithPayload): number {
+  const payload = (task.payload ?? {}) as Record<string, unknown>;
+  const harvest = payload.harvest as Record<string, unknown> | undefined;
+  return Number(payload.torrentId ?? harvest?.torrentId ?? 0) || 0;
+}
+
+/** BT 任务详情（和 transmission web 9091 的「点进去看」对齐）：实时状态 + 每个文件勾选 */
+tasksRouter.get(
+  '/:id/bt',
+  asyncHandler(async (req, res) => {
+    const task = tasksRepo.get(Number(req.params.id)) as TaskWithPayload | null;
+    if (!task) throw notFound('任务不存在', 'TASK_NOT_FOUND');
+    if (task.module !== 'transmission') throw badRequest('只有 BT 任务才有这个详情');
+    const torrentId = torrentIdOfTask(task);
+    const torrent = torrentId ? await torrentDetail(torrentId) : null;
+    const mask = !showFileNames();
+    res.json({
+      title: mask ? maskName(task.title) : task.title,
+      task: {
+        id: task.id,
+        module: task.module,
+        status: task.status,
+        error: task.error,
+        progress: task.progress,
+        speedBps: task.speedBps,
+      },
+      torrent: torrent
+        ? { ...torrent, files: torrent.files.map((f) => ({ ...f, name: mask ? maskName(f.name) : f.name })) }
+        : null,
+    });
+  }),
+);
+
+/** 勾选 BT 任务要下载哪些文件（transmission: files-wanted / files-unwanted） */
+tasksRouter.post(
+  '/:id/bt/files',
+  asyncHandler(async (req, res) => {
+    const task = tasksRepo.get(Number(req.params.id)) as TaskWithPayload | null;
+    if (!task) throw notFound('任务不存在', 'TASK_NOT_FOUND');
+    const torrentId = torrentIdOfTask(task);
+    if (!torrentId) throw badRequest('该任务还没有进入 transmission（尚未开始下载）');
+    const wanted = Array.isArray(req.body?.wanted) ? (req.body.wanted as unknown[]).map((n) => Number(n)) : [];
+    if (!wanted.length) throw badRequest('至少要保留一个文件');
+    await setTorrentFilesWanted(torrentId, wanted);
+    const detail = await torrentDetail(torrentId);
+    if (detail) {
+      const kept = detail.files.filter((f) => wanted.includes(f.index));
+      const selectedBytes = kept.reduce((sum, f) => sum + f.length, 0);
+      const payload = (task.payload ?? {}) as Record<string, unknown>;
+      tasksRepo.update(task.id, { expectBytes: selectedBytes, payload: { ...payload, selectedBytes } });
+      const seedId = Number(payload.seedId ?? 0);
+      if (seedId) seedsRepo.update(seedId, { sizeBytes: selectedBytes, fileCount: kept.length });
+    }
+    res.json({ ok: true, detail });
+  }),
+);
+
+/** 开始 / 暂停这个 BT 任务（相当于 9091 上的 Start / Pause） */
+tasksRouter.post(
+  '/:id/bt/action',
+  asyncHandler(async (req, res) => {
+    const task = tasksRepo.get(Number(req.params.id)) as TaskWithPayload | null;
+    if (!task) throw notFound('任务不存在', 'TASK_NOT_FOUND');
+    const action = String(req.body?.action ?? '');
+    if (action !== 'start' && action !== 'stop') throw badRequest('未知操作（只支持 start / stop）');
+    const torrentId = torrentIdOfTask(task);
+    if (!torrentId) throw badRequest('该任务还没有进入 transmission（尚未开始下载）');
+    await torrentStartStop(torrentId, action);
+    if (['waiting', 'parsing', 'downloading', 'paused', 'failed'].includes(task.status)) {
+      const payload = (task.payload ?? {}) as Record<string, unknown>;
+      if (action === 'start') {
+        tasksRepo.update(task.id, { status: 'downloading', error: null, payload: { ...payload, pausedBySpace: false } });
+      } else {
+        tasksRepo.update(task.id, { status: 'paused', speedBps: 0, error: null });
+      }
+      kickScheduler();
+    }
+    res.json({ ok: true, torrent: await torrentDetail(torrentId) });
   }),
 );
 

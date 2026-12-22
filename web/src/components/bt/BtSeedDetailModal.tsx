@@ -25,15 +25,24 @@ function toneOf(detail: BtSeedDetail | null): 'success' | 'warning' | 'danger' |
  *   · 每个文件的大小 / 已下载 / 是否勾选 —— 可取消勾选（不下载这个文件），也可把没勾的重新勾上
  *   · 开始 / 暂停（相当于 9091 上的 Start / Pause）
  */
+export type BtDetailSubject = { kind: 'seed' | 'task'; id: number }
+
 export function BtSeedDetailModal({
-  seedId,
+  subject,
   onClose,
   onChanged,
 }: {
-  seedId: number | null
+  /** 从种子页打开（kind=seed）或从任务页打开（kind=task） */
+  subject: BtDetailSubject | null
   onClose: () => void
   onChanged?: () => void
 }) {
+  const subjectKind = subject?.kind
+  const subjectId = subject?.id ?? 0
+  const loadDetail = useCallback(async () => {
+    if (!subject) throw new Error('缺少对象')
+    return subject.kind === 'task' ? api.taskBtDetail(subject.id) : api.btSeedDetail(subject.id)
+  }, [subject])
   const toast = useToast()
   const [detail, setDetail] = useState<BtSeedDetail | null>(null)
   const [loading, setLoading] = useState(false)
@@ -45,10 +54,11 @@ export function BtSeedDetailModal({
   const dirtyRef = useRef(false)
 
   const load = useCallback(async (silent = false) => {
-    if (!seedId) return
+    if (!subjectKind || !subjectId) return
     if (!silent) setLoading(true)
     try {
-      const d = await api.btSeedDetail(seedId)
+      const d = await loadDetail()
+      if (!d) return
       setDetail(d)
       setError(null)
       if (!dirtyRef.current) {
@@ -59,7 +69,7 @@ export function BtSeedDetailModal({
     } finally {
       if (!silent) setLoading(false)
     }
-  }, [seedId])
+  }, [subjectKind, subjectId, loadDetail])
 
   useEffect(() => {
     setDetail(null)
@@ -67,11 +77,11 @@ export function BtSeedDetailModal({
     setDirty(false)
     dirtyRef.current = false
     setWanted(new Set())
-    if (!seedId) return
+    if (!subjectKind || !subjectId) return
     void load()
     const timer = window.setInterval(() => void load(true), 3000)
     return () => window.clearInterval(timer)
-  }, [seedId, load])
+  }, [subjectKind, subjectId, load])
 
   const toggle = (index: number): void => {
     setWanted((current) => {
@@ -85,14 +95,18 @@ export function BtSeedDetailModal({
   }
 
   const save = async (): Promise<void> => {
-    if (!seedId) return
+    if (!subjectKind || !subjectId) return
     if (!wanted.size) {
       toast.warning('至少要保留一个文件', '全部取消的话 transmission 会报 No data found')
       return
     }
     setSaving(true)
     try {
-      await api.btSeedSetFiles(seedId, [...wanted].sort((a, b) => a - b))
+      const saved =
+        subjectKind === 'task'
+          ? await api.taskBtSetFiles(subjectId, [...wanted].sort((a, b) => a - b))
+          : await api.btSeedSetFiles(subjectId, [...wanted].sort((a, b) => a - b))
+      void saved
       dirtyRef.current = false
       setDirty(false)
       toast.success('已更新下载文件', `现在下载 ${wanted.size} 个文件`)
@@ -106,10 +120,11 @@ export function BtSeedDetailModal({
   }
 
   const act = async (action: 'start' | 'stop'): Promise<void> => {
-    if (!seedId) return
+    if (!subjectKind || !subjectId) return
     setActing(true)
     try {
-      await api.btSeedAction(seedId, action)
+      if (subjectKind === 'task') await api.taskBtAction(subjectId, action)
+      else await api.btSeedAction(subjectId, action)
       toast.success(action === 'start' ? '已恢复下载' : '已暂停', 'transmission 里的种子状态已同步')
       await load(true)
       onChanged?.()
@@ -126,8 +141,8 @@ export function BtSeedDetailModal({
 
   return (
     <Modal
-      open={Boolean(seedId)}
-      title={detail?.seed.name ?? '种子详情'}
+      open={Boolean(subjectId)}
+      title={detail?.title ?? detail?.seed?.name ?? 'BT 详情'}
       description={
         detail ? (
           <span className="flex flex-wrap items-center gap-2">

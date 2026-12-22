@@ -434,7 +434,11 @@ export default function BtQueuedPage() {
         }}
         onConfirm={() => void handleBulkDelete()}
       />
-      <BtSeedDetailModal seedId={detailId} onClose={() => setDetailId(null)} onChanged={() => void load(true)} />
+      <BtSeedDetailModal
+        subject={detailId ? { kind: 'seed', id: detailId } : null}
+        onClose={() => setDetailId(null)}
+        onChanged={() => void load(true)}
+      />
     </div>
   )
 }

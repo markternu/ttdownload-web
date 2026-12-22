@@ -107,3 +107,48 @@ test('全不勾文件要被拒绝（否则 transmission 报 No data found）', a
     assert.equal(res.status, 400);
   });
 });
+
+test('任务页 BT 详情：/api/tasks/:id/bt 带实时状态和文件；可勾选文件、可暂停/继续', async () => {
+  updateSettings({ showFileNames: true });
+  mock.state.torrents = [
+    {
+      id: 7,
+      name: 'Demo',
+      hashString: 'h1',
+      percentDone: 0.5,
+      files: [
+        { name: 'a.mp4', length: 100, bytesCompleted: 50 },
+        { name: 'b.jpg', length: 20, bytesCompleted: 0 },
+      ],
+    },
+  ];
+  const task = tasksRepo.create({ module: 'transmission', title: 'TaskDemo', platform: 'BT' });
+  tasksRepo.update(task.id, { status: 'downloading', payload: { torrentId: 7 } });
+
+  await withServer(async (base) => {
+    const d = await (await fetch(`${base}/api/tasks/${task.id}/bt`)).json();
+    assert.ok(d.torrent, '任务详情要带 transmission 实时状态');
+    assert.equal(d.title, 'TaskDemo');
+    assert.equal(d.torrent.files.length, 2);
+    assert.equal(d.torrent.files[0].name, 'a.mp4');
+
+    const saved = await postJson(`${base}/api/tasks/${task.id}/bt/files`, { wanted: [0] });
+    assert.equal(saved.status, 200);
+    assert.ok(mock.state.torrentSets.some((s) => Array.isArray(s['files-unwanted']) && s['files-unwanted'].includes(1)));
+
+    const stopped = await postJson(`${base}/api/tasks/${task.id}/bt/action`, { action: 'stop' });
+    assert.equal(stopped.status, 200);
+    assert.equal(tasksRepo.get(task.id).status, 'paused');
+
+    const started = await postJson(`${base}/api/tasks/${task.id}/bt/action`, { action: 'start' });
+    assert.equal(started.status, 200);
+    assert.equal(tasksRepo.get(task.id).status, 'downloading');
+  });
+
+  // 非 BT 任务：明确拒绝
+  const aria = tasksRepo.create({ module: 'aria2', title: 'not bt', platform: 'URL', url: 'http://x/a.mp4' });
+  await withServer(async (base) => {
+    const res = await fetch(`${base}/api/tasks/${aria.id}/bt`);
+    assert.equal(res.status, 400);
+  });
+});

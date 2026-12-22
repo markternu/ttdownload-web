@@ -3,6 +3,8 @@ import { Link, useLocation } from 'react-router-dom'
 import { TaskFilterBar } from '../components/task/TaskFilterBar'
 import type { ViewMode } from '../components/task/TaskFilterBar'
 import { TaskCard } from '../components/task/TaskCard'
+import { BtSeedDetailModal } from '../components/bt/BtSeedDetailModal'
+import type { BtDetailSubject } from '../components/bt/BtSeedDetailModal'
 import { TaskActions } from '../components/task/TaskActions'
 import { TaskBulkBar } from '../components/task/TaskBulkBar'
 import {
@@ -158,6 +160,7 @@ export default function TasksPage() {
   const isMain = pageView === 'main'
   const shownSections = SECTIONS.filter((s) => cfg.sections.includes(s.key))
 
+  const [btSubject, setBtSubject] = useState<BtDetailSubject | null>(null)
   const [module, setModule] = useState('')
   const [status, setStatus] = useState('')
   const [query, setQuery] = useState('')
@@ -265,9 +268,20 @@ export default function TasksPage() {
         <div className="flex items-center gap-3">
           <Thumbnail src={task.meta?.thumbnail} alt={task.title} className="w-16" />
           <div className="min-w-0 max-w-[240px]">
-            <p className="truncate text-sm font-medium text-slate-800 dark:text-slate-100" title={task.title}>
-              {task.title}
-            </p>
+            {task.module === 'transmission' ? (
+              <button
+                type="button"
+                className="block max-w-full truncate text-left text-sm font-medium text-slate-800 hover:text-brand-600 hover:underline dark:text-slate-100 dark:hover:text-brand-400"
+                title={`${task.title}（点击看 BT 详情/勾选文件）`}
+                onClick={() => setBtSubject({ kind: 'task', id: task.id })}
+              >
+                {task.title}
+              </button>
+            ) : (
+              <p className="truncate text-sm font-medium text-slate-800 dark:text-slate-100" title={task.title}>
+                {task.title}
+              </p>
+            )}
             {isPublishTask(task) ? (
               <span className="mt-0.5 inline-block rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
                 归档发布（种子下载产生的子任务）
@@ -355,7 +369,12 @@ export default function TasksPage() {
       headerClassName: 'text-right',
       className: 'text-right',
       render: (task) => (
-        <div className="flex justify-end">
+        <div className="flex items-center justify-end gap-1">
+          {task.module === 'transmission' ? (
+            <Button size="sm" variant="outline" onClick={() => setBtSubject({ kind: 'task', id: task.id })}>
+              BT 详情
+            </Button>
+          ) : null}
           <TaskActions task={task} onDone={() => void refresh()} onError={handleError} compact />
         </div>
       ),
@@ -537,6 +556,9 @@ export default function TasksPage() {
                         onToggleSelect={selection.toggle}
                         onChanged={() => void refresh()}
                         onError={handleError}
+                        onOpenBtDetail={
+                          task.module === 'transmission' ? () => setBtSubject({ kind: 'task', id: task.id }) : undefined
+                        }
                       />
                     ))}
                   </div>
@@ -605,6 +627,11 @@ export default function TasksPage() {
         executeLabel={`确认全部删除（${selection.count} 个）`}
         onClose={() => setBulkPendingDelete(false)}
         onConfirm={() => void confirmBulkDelete()}
+      />
+      <BtSeedDetailModal
+        subject={btSubject}
+        onClose={() => setBtSubject(null)}
+        onChanged={() => void refresh()}
       />
     </div>
   )

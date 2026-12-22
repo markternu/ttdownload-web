@@ -365,8 +365,10 @@ export interface BtTorrentDetail extends BtTorrentBrief {
 }
 
 export interface BtSeedDetail {
-  seed: SeedItem
-  task: { id: number; status: string; error?: string | null; progress: number; speedBps: number } | null
+  /** 标题（种子名/任务标题；隐私开关关闭时是 ****） */
+  title?: string
+  seed?: SeedItem
+  task: { id: number; status: string; error?: string | null; progress: number; speedBps: number; module?: string } | null
   torrent: BtTorrentDetail | null
 }
 

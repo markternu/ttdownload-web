@@ -97,6 +97,7 @@ btRouter.get(
     const torrent = torrentId ? await torrentDetail(torrentId) : null;
     const mask = !showFileNames();
     res.json({
+      title: mask ? maskName(seed.name) : seed.name,
       seed: { ...seed, name: mask ? maskName(seed.name) : seed.name },
       task: task
         ? {

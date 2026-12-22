@@ -15,7 +15,7 @@ import {
 import { MODULE_LABELS } from '../../lib/api'
 import { platformTone } from '../../lib/constants'
 import type { Task } from '../../types'
-import { Badge, ProgressBar, Thumbnail } from '../ui'
+import { Badge, Button, ProgressBar, Thumbnail } from '../ui'
 import { TaskActions } from './TaskActions'
 
 const MODULE_ICON = {
@@ -37,6 +37,8 @@ export interface TaskCardProps {
   selectable?: boolean
   selected?: boolean
   onToggleSelect?: (id: number) => void
+  /** BT（transmission）任务：打开详情（对齐 9091 的点进去看 + 文件勾选） */
+  onOpenBtDetail?: () => void
 }
 
 /** 任务卡片：移动端与卡片视图使用，突出下载进度 */
@@ -50,6 +52,7 @@ export function TaskCard({
   selectable = false,
   selected = false,
   onToggleSelect,
+  onOpenBtDetail,
 }: TaskCardProps) {
   const meta = statusMeta(task.status)
   const Icon = MODULE_ICON[task.module] ?? Download
@@ -196,8 +199,13 @@ export function TaskCard({
             </p>
           ) : null}
 
-          <div className="mt-3">
+          <div className="mt-3 flex flex-wrap items-center gap-2">
             <TaskActions task={task} onDone={onChanged} onError={onError} compact={compact} />
+            {onOpenBtDetail ? (
+              <Button size="sm" variant="outline" onClick={onOpenBtDetail}>
+                BT 详情
+              </Button>
+            ) : null}
           </div>
         </div>
       </div>
